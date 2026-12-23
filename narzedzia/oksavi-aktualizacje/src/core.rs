@@ -96,6 +96,12 @@ pub fn explain_error(log: &str) -> Option<&'static str> {
     {
         Some("Zły podpis repozytorium lub pakietu: pliki mogły zostać podmienione albo brakuje klucza. Nic z tego źródła nie zostało zainstalowane.")
     } else if has(&[
+        "invalid or corrupted package",
+        "uszkodzony pakiet",
+        "suma kontrolna",
+    ]) {
+        Some("Pobrany pakiet jest uszkodzony albo ktoś go podmienił (nie zgadza się suma kontrolna lub podpis). Sprawdź ponownie później.")
+    } else if has(&[
         "could not resolve",
         "resolving timed out",
         "failed to connect",
@@ -223,6 +229,11 @@ mod tests {
                 .unwrap()
                 .contains("zablokowana")
         );
+        assert!(explain_error(
+            "błąd: nie udało się dokonać transakcji (Niepoprawny lub uszkodzony pakiet)"
+        )
+        .unwrap()
+        .starts_with("Pobrany pakiet"));
         assert_eq!(explain_error("upgrading nano..."), None);
     }
 

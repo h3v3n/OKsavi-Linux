@@ -218,8 +218,8 @@ impl App {
         if let Some(stdin) = &mut self.stdin {
             let _ = writeln!(stdin, "{text}").and_then(|_| stdin.flush());
         }
-        // odpowiedź w logu; kończy linię pytania, więc nie zostanie wykryte drugi raz
-        self.log.extend_from_slice(format!("{text}\n").as_bytes());
+        // Odpowiedzi nie dopisujemy do logu: gdy wejście nie jest terminalem, pacman sam ją
+        // powtarza. Pytanie wykrywamy tylko po nowym wyjściu, więc nie wróci drugi raz.
         self.prompt = None;
         self.answer.clear();
     }

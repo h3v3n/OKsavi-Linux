@@ -1107,6 +1107,11 @@ def harden_privileges(target_root):
 
     # Zawezone reguly Polkit sa w pakiecie oksavi-settings; luzne (np. z OKay DE) usuwamy.
     (target_root / "etc" / "polkit-1" / "rules.d" / OKAY_DE_POLKIT_NAME).unlink(missing_ok=True)
+    # Katalog powstaje przy budowie ISO jako 755; pakiet polkit chce root:polkitd (102) 750.
+    rules_d = target_root / "usr" / "share" / "polkit-1" / "rules.d"
+    if rules_d.is_dir():
+        os.chown(rules_d, 0, 102)
+        os.chmod(rules_d, 0o750)
 
     run_critical(["arch-chroot", str(target_root), "visudo", "-c"], "weryfikacja konfiguracji sudo (visudo -c)",
                  stdout=subprocess.DEVNULL)
