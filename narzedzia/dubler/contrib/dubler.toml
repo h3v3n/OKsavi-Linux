@@ -1,0 +1,63 @@
+# /etc/dubler.toml — konfiguracja dublera (Oksavi Linux).
+# Wszystkie wartości poniżej są domyślne; brak pliku działa tak samo.
+
+[paths]
+# Snapshoty muszą leżeć na tym samym systemie plików Btrfs co /.
+snapshot_dir = "/var/lib/dubler/snapshots"
+report_dir = "/var/lib/dubler/reports"
+# Tymczasowe IgnorePkg (dubler hold). Dodaj do sekcji [options] w pacman.conf:
+#   Include = /etc/pacman.d/dubler-ignore.conf
+ignore_file = "/etc/pacman.d/dubler-ignore.conf"
+pkg_cache = "/var/cache/pacman/pkg"
+
+[update]
+# Podpina hostowy cache paczek do kopii (prawdziwa aktualizacja nie pobiera ich drugi raz).
+share_pkg_cache = true
+# Rozruch i aplikacje także PRZED aktualizacją; raportowane są tylko nowe problemy.
+baseline = true
+extra_pacman_args = []
+
+[timeouts]  # sekundy
+update = 3600
+boot = 180
+app = 10
+shutdown = 60
+
+[boot]
+private_network = true
+# Maskowane w kopii (wzorce z *), żeby nie odpaliły się w kontenerze.
+mask_units = ["dubler.timer", "dubler.service"]
+# Awarie tych jednostek nie są zgłaszane.
+ignore_units = ["systemd-networkd-wait-online.service", "NetworkManager-wait-online.service"]
+# Fragmenty komunikatów journala do pominięcia.
+ignore_journal = []
+boot_time_warn_pct = 50
+
+[apps]
+enabled = true
+# direct | xvfb-run | weston | cage | custom
+backend = "xvfb-run"
+# Dla backend = "custom": własny kompozytor bezgłowy, np. ["oksavi-headless", "--"].
+# Kompozytor może wypisać na stderr „DUBLER_FIRST_FRAME_MS=<n>” (czas do pierwszej klatki).
+custom_wrapper = []
+# Nazwa użytkownika, "root" albo "auto" (pierwszy uid >= 1000).
+user = "auto"
+# /home hosta przez overlay — zapisy aplikacji trafiają do tmpfs, nie na dysk.
+home_overlay = true
+private_network = true
+# Wykrywanie aplikacji z historii jednostek app-*.scope w journalu.
+auto_detect = true
+max_auto = 8
+detect_days = 30
+exclude = ["xdg-user-dirs*"]
+
+# Własna lista (nadpisuje wykryte aplikacje o tej samej nazwie):
+# [[apps.list]]
+# name = "firefox"
+# command = "firefox --new-instance about:blank"
+#
+# [[apps.list]]
+# name = "ripgrep"
+# command = "rg --version"
+# gui = false          # uruchom bezpośrednio, bez kompozytora
+# timeout = 5

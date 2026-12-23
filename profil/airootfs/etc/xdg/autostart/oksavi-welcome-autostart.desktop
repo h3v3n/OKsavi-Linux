@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Powitanie OKsavi Linux
+Exec=/usr/local/bin/oksavi-welcome --autostart
+Icon=oksavi-welcome
+Terminal=false
+NoDisplay=true
+X-KDE-autostart-after=panel

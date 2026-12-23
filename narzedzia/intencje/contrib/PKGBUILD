@@ -1,0 +1,35 @@
+# Oksavi Linux – lokalny PKGBUILD (budowany z drzewa źródeł: makepkg -p contrib/PKGBUILD)
+pkgname=intencje
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Oksavi: konfiguracja jako lista intencji – automatyczne scalanie plików .pacnew'
+arch=('x86_64')
+license=('GPL-3.0-or-later')
+depends=('pacman' 'curl' 'gcc-libs' 'glibc')
+makedepends=('cargo')
+options=('!lto')
+
+_src() { cd "$startdir/.."; }
+
+prepare() {
+  _src
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  _src
+  CARGO_TARGET_DIR=target cargo build --frozen --release
+}
+
+check() {
+  _src
+  cargo test --frozen --release
+}
+
+package() {
+  _src
+  install -Dm755 target/release/intencje "$pkgdir/usr/bin/intencje"
+  # Hooki z pakietów trafiają do /usr/share/libalpm/hooks (te z /etc mają pierwszeństwo).
+  install -Dm644 contrib/90-oksavi-intencje.hook "$pkgdir/usr/share/libalpm/hooks/90-oksavi-intencje.hook"
+  install -dm755 "$pkgdir/etc/oksavi/intents"
+}

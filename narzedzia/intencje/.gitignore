@@ -1,0 +1,4 @@
+/target
+/contrib/src/
+/contrib/pkg/
+/contrib/*.pkg.tar.zst

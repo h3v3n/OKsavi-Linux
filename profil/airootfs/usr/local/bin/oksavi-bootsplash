@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+
+import argparse
+import gzip
+import sys
+import time
+from pathlib import Path
+
+ASSET_PATH = Path("/usr/local/share/oksavi/oksavi-logo.bgra.gz")
+IMG_W = 640
+IMG_H = 480
+
+
+def read_sysfs_int(path, default=0):
+    try:
+        return int(path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return default
+
+
+def read_fb_geometry():
+    fb_sys = Path("/sys/class/graphics/fb0")
+    if not fb_sys.exists():
+        return 0, 0, 0, 0
+    try:
+        vsize = (fb_sys / "virtual_size").read_text(encoding="utf-8").strip()
+        w_str, h_str = vsize.split(",")
+        width, height = int(w_str), int(h_str)
+    except (OSError, ValueError):
+        return 0, 0, 0, 0
+
+    bpp = read_sysfs_int(fb_sys / "bits_per_pixel", 32)
+    stride = read_sysfs_int(fb_sys / "stride", width * (bpp // 8))
+    return width, height, bpp, stride
+
+
+def render_splash(duration=0.0):
+    fb_dev = Path("/dev/fb0")
+    if not fb_dev.exists() or not ASSET_PATH.is_file():
+        return
+
+    width, height, bpp, stride = read_fb_geometry()
+    if width < IMG_W or height < IMG_H or bpp not in (24, 32):
+        return
+
+    try:
+        raw_img = gzip.decompress(ASSET_PATH.read_bytes())
+    except OSError:
+        return
+
+    bytes_per_pixel = bpp // 8
+    sys.stdout.write("\033[?25l\033[2J\033[H")
+    sys.stdout.flush()
+
+    bg_pixel = bytes([13, 16, 12, 255]) if bpp == 32 else bytes([13, 16, 12])
+    bg_row = bg_pixel * width
+    start_x = (width - IMG_W) // 2
+    start_y = (height - IMG_H) // 2
+    img_row_bytes = IMG_W * 4
+
+    try:
+        with fb_dev.open("r+b", buffering=0) as fb:
+            for y in range(height):
+                fb.seek(y * stride)
+                fb.write(bg_row)
+
+            for iy in range(IMG_H):
+                fb.seek((start_y + iy) * stride + start_x * bytes_per_pixel)
+                offset = iy * img_row_bytes
+                row_slice = raw_img[offset : offset + img_row_bytes]
+                if bpp == 32:
+                    fb.write(row_slice)
+                else:
+                    bgr_row = bytearray(IMG_W * 3)
+                    for px in range(IMG_W):
+                        bgr_row[px * 3 : px * 3 + 3] = row_slice[px * 4 : px * 4 + 3]
+                    fb.write(bgr_row)
+
+        # Bez blokowania bootu: przy duration=0 obraz zostaje na framebufferze,
+        # dopoki getty / ekran logowania go nie nadpisze.
+        if duration > 0:
+            time.sleep(duration)
+    except OSError:
+        pass
+    finally:
+        if duration > 0:
+            sys.stdout.write("\033[?25h\033[2J\033[H")
+        else:
+            sys.stdout.write("\033[?25h")
+        sys.stdout.flush()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--duration", type=float, default=0.0)
+    args = parser.parse_args()
+    render_splash(duration=args.duration)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+
+marker="${XDG_CONFIG_HOME:-$HOME/.config}/oksavi/browser-installer-pinned"
+js_file="/usr/local/share/oksavi/pin-browser-installer.js"
+
+[[ -f "$marker" ]] && exit 0
+[[ -f "$js_file" ]] || exit 0
+
+for _ in $(seq 1 60); do
+    if dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus \
+        org.freedesktop.DBus.NameHasOwner string:org.kde.plasmashell 2>/dev/null | grep -q "boolean true"; then
+        break
+    fi
+    sleep 1
+done
+
+sleep 3
+
+if dbus-send --session --print-reply --dest=org.kde.plasmashell /PlasmaShell \
+    org.kde.PlasmaShell.evaluateScript "string:$(cat "$js_file")" >/dev/null 2>&1; then
+    mkdir -p "$(dirname "$marker")"
+    touch "$marker"
+fi

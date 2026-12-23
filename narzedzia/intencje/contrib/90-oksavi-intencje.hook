@@ -1,0 +1,14 @@
+# Oksavi Linux – intencje: automatyczne scalanie plików .pacnew
+# Wygenerowane przez `intencje hook`.
+
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Package
+Target = *
+
+[Action]
+Description = Nakładanie intencji użytkownika na pliki .pacnew/.pacsave...
+When = PostTransaction
+Exec = /usr/bin/intencje merge --hook

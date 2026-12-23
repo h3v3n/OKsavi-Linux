@@ -1,0 +1,23 @@
+[Unit]
+Description=dubler: test aktualizacji systemu na efemerycznym snapshocie Btrfs
+Wants=network-online.target
+After=network-online.target systemd-machined.service
+# Nie testuj w trakcie prawdziwej aktualizacji.
+ConditionPathExists=!/var/lib/pacman/db.lck
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/dubler run
+# 2 = wykryto regresje, 3 = aktualizacja wymaga decyzji. To wyniki testu, a nie awaria usługi
+# (szczegóły: dubler report).
+SuccessExitStatus=2 3
+# SIGTERM trafia tylko do dublera: kończy kontener i usuwa snapshot,
+# reszta procesów dostaje SIGKILL dopiero po TimeoutStopSec.
+KillMode=mixed
+TimeoutStartSec=3h
+TimeoutStopSec=5min
+Nice=10
+IOSchedulingClass=idle
+CPUSchedulingPolicy=batch
+# Bez sandboxingu: dubler musi robić snapshoty Btrfs, uruchamiać systemd-nspawn
+# (rejestracja w machined, montowania, przestrzenie nazw) i czytać /home do overlayu.

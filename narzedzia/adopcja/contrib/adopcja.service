@@ -1,0 +1,35 @@
+[Unit]
+Description=adopcja – wykrywanie ręcznych instalacji poza pacmanem (Oksavi Linux)
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/adopcja daemon
+Restart=on-failure
+RestartSec=5
+Nice=10
+
+# fanotify: CAP_SYS_ADMIN; /proc/<pid>/cwd innych procesów: CAP_SYS_PTRACE;
+# odczyt bazy pacmana i plików, open_by_handle_at: CAP_DAC_READ_SEARCH;
+# proc connector (netlink CN_PROC): CAP_NET_ADMIN.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_NET_ADMIN
+NoNewPrivileges=yes
+# Znacznik fanotify obejmuje cały system plików (FAN_MARK_FILESYSTEM),
+# więc działa także z prywatną przestrzenią montowań.
+ProtectSystem=strict
+ReadWritePaths=/var/lib/adopcja
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+StateDirectory=adopcja
+StateDirectoryMode=0755
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# OKsavi Linux - Autonomiczny zarzadca profili zasilania CPU & iGPU (AMD APU)
+# Chroniony blokada flock oraz w 100% bezpieczna detekcja pod set -e
+# ==============================================================================
+set -euo pipefail
+
+LOCK_DIR="/run/lock"
+mkdir -p "$LOCK_DIR" 2>/dev/null || true
+LOCK_FILE="${LOCK_DIR}/oksavi-power-profile.lock"
+
+exec 200>"$LOCK_FILE"
+flock -x 200
+
+ARG_MODE="${1:-}"
+
+detect_power_state() {
+    local ps
+    local ps_type
+    local ps_online
+    local is_ac=0
+    local is_bat=0
+
+    for ps in /sys/class/power_supply/*; do
+        if [ -d "$ps" ] && [ -r "$ps/type" ] && [ -r "$ps/online" ]; then
+            ps_type="$(cat "$ps/type" 2>/dev/null || echo "")"
+            ps_online="$(cat "$ps/online" 2>/dev/null || echo "0")"
+
+            if [ "$ps_type" = "Mains" ] || [ "$ps_type" = "USB_PD" ] || [ "$ps_type" = "USB" ] || [ "$ps_type" = "ADP" ]; then
+                if [ "$ps_online" = "1" ]; then
+                    is_ac=1
+                fi
+            elif [ "$ps_type" = "Battery" ]; then
+                is_bat=1
+            fi
+        fi
+    done
+
+    if [ "$is_ac" -eq 1 ]; then
+        echo "ac"
+    elif [ "$is_bat" -eq 1 ]; then
+        echo "bat"
+    elif [ -n "$ARG_MODE" ]; then
+        echo "$ARG_MODE"
+    else
+        echo "ac"
+    fi
+    return 0
+}
+
+EFFECTIVE_MODE="$(detect_power_state)"
+
+if [ "$EFFECTIVE_MODE" = "ac" ]; then
+    if command -v powerprofilesctl >/dev/null 2>&1; then
+        powerprofilesctl set performance 2>/dev/null || true
+    fi
+
+    for cpu in /sys/devices/system/cpu/cpu[0-9]*; do
+        if [ -f "$cpu/cpufreq/scaling_governor" ]; then
+            echo "performance" > "$cpu/cpufreq/scaling_governor" 2>/dev/null || true
+        fi
+        if [ -f "$cpu/cpufreq/energy_performance_preference" ]; then
+            echo "performance" > "$cpu/cpufreq/energy_performance_preference" 2>/dev/null || true
+        fi
+    done
+
+    if [ -f /sys/module/pcie_aspm/parameters/policy ]; then
+        echo "performance" > /sys/module/pcie_aspm/parameters/policy 2>/dev/null || true
+    fi
+
+    for card in /sys/class/drm/card[0-9]*/device; do
+        if [ -f "$card/power_dpm_force_performance_level" ]; then
+            echo "high" > "$card/power_dpm_force_performance_level" 2>/dev/null || true
+        fi
+    done
+else
+    if command -v powerprofilesctl >/dev/null 2>&1; then
+        powerprofilesctl set balanced 2>/dev/null || true
+    fi
+
+    for cpu in /sys/devices/system/cpu/cpu[0-9]*; do
+        if [ -f "$cpu/cpufreq/scaling_governor" ]; then
+            echo "powersave" > "$cpu/cpufreq/scaling_governor" 2>/dev/null || true
+        fi
+        if [ -f "$cpu/cpufreq/energy_performance_preference" ]; then
+            echo "balance_power" > "$cpu/cpufreq/energy_performance_preference" 2>/dev/null || true
+        fi
+    done
+
+    if [ -f /sys/module/pcie_aspm/parameters/policy ]; then
+        echo "default" > /sys/module/pcie_aspm/parameters/policy 2>/dev/null || true
+    fi
+
+    for card in /sys/class/drm/card[0-9]*/device; do
+        if [ -f "$card/power_dpm_force_performance_level" ]; then
+            echo "auto" > "$card/power_dpm_force_performance_level" 2>/dev/null || true
+        fi
+    done
+fi

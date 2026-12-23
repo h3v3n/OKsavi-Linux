@@ -1,0 +1,15 @@
+[package]
+name = "oksavi-browser-installer"
+version = "1.0.0"
+edition = "2021"
+description = "Instalator Przegladarek dla OKsavi Linux"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+eframe = "0.29"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,12 @@
+[Unit]
+Description=Unmute All Sound Card Controls For Use With The Live OKsavi Linux Environment
+# Uruchamiane po pojawieniu sie urzadzen audio (sound.target) - bez przestarzalego systemd-udev-settle.
+After=sound.target
+ConditionKernelCommandLine=accessibility=on
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/livecd-sound -u
+
+[Install]
+WantedBy=sound.target

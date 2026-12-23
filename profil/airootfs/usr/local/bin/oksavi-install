@@ -1,0 +1,2166 @@
+#!/usr/bin/env python3
+
+import getpass
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+G_BRIGHT = "\033[1;32m"
+G_DARK = "\033[0;32m"
+G_BG = "\033[42;30m"
+WHITE = "\033[1;37m"
+RESET = "\033[0m"
+
+CONFIG_PATH = Path("/tmp/oksavi-install-config.json")
+CREDS_PATH = Path("/tmp/oksavi-creds.json")
+
+DESKTOP_PROFILES = {
+    "okay-de": {
+        "id": "okay-de",
+        # Bez polpauzy: czcionka konsoli lat2-16 nie ma znaku "—".
+        "name": "OKay DE [Alpha/Beta - dla zaawansowanych / testerów]",
+        "badge": "Eksperymentalny - dziala bez Internetu",
+        "short_desc": (
+            "Autorski kompozytor Wayland OKsavi (Rust + Smithay) w AKTYWNYM ROZWOJU.\n"
+            "      Moze zawierac bledy i zmieniac sie z wersji na wersje - wybierz go,\n"
+            "      jesli chcesz testowac nowosci. Do codziennej pracy zalecamy KDE Plasma."
+        ),
+        "requires_internet": False,
+        "display_manager": "sddm.service",
+        "session": "okay-de",
+        # Zaleznosci uruchomieniowe okay-de / okay-term / okay-files - wszystkie sa na nosniku ISO
+        # (packages.x86_64), wiec instalacja OKay DE dziala offline.
+        "extra_packages": [
+            "sddm", "seatd", "libinput", "libxkbcommon", "mesa", "vulkan-intel", "vulkan-radeon",
+            "wayland", "xorg-xwayland", "polkit", "polkit-gnome", "xdg-desktop-portal", "xdg-desktop-portal-gtk",
+            "xdg-desktop-portal-wlr", "xdg-user-dirs", "xdg-utils", "wl-clipboard", "grim", "slurp", "librsvg",
+            "pipewire", "pipewire-audio", "pipewire-pulse", "wireplumber", "networkmanager", "bluez-utils",
+            "brightnessctl", "swayidle", "udisks2", "gvfs", "libnotify", "qt6-wayland", "gtk3", "gtk4",
+            "noto-fonts", "ttf-jetbrains-mono", "ttf-jetbrains-mono-nerd", "adwaita-icon-theme",
+        ],
+    },
+    "kde": {
+        "id": "kde",
+        "name": "KDE Plasma",
+        "badge": "Zalecany - wymaga polaczenia z Internetem",
+        "short_desc": (
+            "Nowoczesny, zaawansowany pulpit przypominajacy wygladem system Windows\n"
+            "      (pasek zadan na dole, menu Start, okienka). Wymaga polaczenia z Internetem."
+        ),
+        "requires_internet": True,
+        "display_manager": "sddm.service",
+        "session": "plasma",
+        "extra_packages": [
+            "plasma-meta",
+            "plasma-desktop",
+            "sddm",
+            "sddm-kcm",
+            "konsole",
+            "dolphin",
+            "kate",
+            "ark",
+            "spectacle",
+            "discover",
+            "flatpak-kcm",
+            "xdg-desktop-portal-kde",
+        ],
+    },
+    "none": {
+        "id": "none",
+        "name": "Brak (Czysty wiersz polecen / CLI)",
+        "badge": "Minimalny - bez srodowiska graficznego",
+        "short_desc": (
+            "Czysty system Arch Linux z optymalizacjami OKsavi, ale bez srodowiska graficznego.\n"
+            "      Idealny pod serwery lub wlasna konfiguracje od zera."
+        ),
+        "requires_internet": False,
+        "display_manager": "",
+        "session": "",
+        "extra_packages": [],
+    },
+    "gnome": {
+        "id": "gnome",
+        "name": "GNOME",
+        "badge": "Opcjonalny - wymaga polaczenia z Internetem",
+        "short_desc": (
+            "Przejrzysty, nowoczesny pulpit z duzymi ikonami i gornym paskiem.\n"
+            "      Bardzo prosty i intuicyjny w obsludze, swietnie sprawdza sie na laptopach."
+        ),
+        "requires_internet": True,
+        "display_manager": "gdm.service",
+        "extra_packages": [
+            "gnome",
+            "gnome-tweaks",
+            "gdm",
+        ],
+    },
+    "xfce": {
+        "id": "xfce",
+        "name": "Xfce",
+        "badge": "Opcjonalny - wymaga polaczenia z Internetem",
+        "short_desc": (
+            "Klasyczny, niezwykle lekki i bardzo szybki pulpit. Zuzywa minimalna ilosc\n"
+            "      pamieci RAM, dzieki czemu jest idealny na starsze komputery lub VirtualBox."
+        ),
+        "requires_internet": True,
+        "display_manager": "lightdm.service",
+        "extra_packages": [
+            "xfce4",
+            "xfce4-goodies",
+            "lightdm",
+            "lightdm-gtk-greeter",
+            "network-manager-applet",
+            "pavucontrol",
+        ],
+    },
+}
+
+ZRAM_CONF_TEXT = (
+    "[zram0]\n"
+    "zram-size = ram\n"
+    "compression-algorithm = zstd\n"
+    "swap-priority = 100\n"
+    "fs-type = swap\n"
+)
+
+SNAP_PAC_INI_TEXT = (
+    "[root]\n"
+    "snapshot = True\n"
+    "important_packages = [\"linux-lts\", \"glibc\", \"systemd\", \"grub\"]\n"
+)
+
+MKINITCPIO_HOOKS = ["base", "udev", "autodetect", "microcode", "modconf", "kms", "keyboard", "keymap",
+                    "consolefont", "block", "filesystems", "fsck"]
+
+
+def build_mkinitcpio_conf(btrfs=False, nvidia=False):
+    """mkinitcpio.conf systemu docelowego.
+    - NVIDIA: bez hooka "kms", aby nouveau nie ladowal sie z initramfs (Arch Wiki, nvidia-open).
+    - Btrfs: grub-btrfs-overlayfs na KONCU listy - snapshot (tylko do odczytu) uruchomiony z menu GRUB
+      dostaje warstwe overlayfs i normalnie startuje do pulpitu."""
+    hooks = [h for h in MKINITCPIO_HOOKS if not (nvidia and h == "kms")]
+    if btrfs:
+        hooks.append("grub-btrfs-overlayfs")
+    return f"MODULES=()\nBINARIES=()\nFILES=()\nHOOKS=({' '.join(hooks)})\n"
+
+
+MKINITCPIO_CONF_TEXT = build_mkinitcpio_conf()
+
+# Uklad Btrfs (Oksavi 2.0). /boot lezy w "@", wiec kernel i initramfs sa w kazdym snapshocie,
+# a ESP (/efi) zawiera tylko pliki EFI GRUB-a.
+#  - @var_log i @pkg sa osobnymi subwolumenami: rollback nie cofa logow, snapshoty nie puchna od cache pacmana.
+#  - /var/lib/pacman zostaje w "@" - baza pakietow musi cofac sie razem z systemem.
+# Rollback = podmiana subwolumenu "@" (GRUB dopisuje rootflags=subvol=@, prefix GRUB to /@/boot/grub),
+# dlatego fstab nie moze zawierac subvolid=.
+BTRFS_MOUNT_OPTS = "noatime,compress=zstd:3,space_cache=v2,commit=60,discard=async"
+BTRFS_SUBVOLUMES = (
+    ("@", ""),
+    ("@home", "home"),
+    ("@snapshots", ".snapshots"),
+    ("@var_log", "var/log"),
+    ("@pkg", "var/cache/pacman/pkg"),
+)
+EFI_MOUNTPOINT = "efi"
+# ESP bez dostepu dla zwyklych uzytkownikow (random-seed / pliki EFI).
+EFI_MOUNT_OPTS = "fmask=0077,dmask=0077"
+
+LINUX_LTS_PRESET_TEXT = (
+    "ALL_kver=\"/boot/vmlinuz-linux-lts\"\n"
+    "PRESETS=('default' 'fallback')\n"
+    "default_image=\"/boot/initramfs-linux-lts.img\"\n"
+    "fallback_image=\"/boot/initramfs-linux-lts-fallback.img\"\n"
+    "fallback_options=\"-S autodetect\"\n"
+)
+
+
+# Normalne sudo z haslem dla grupy wheel (zastepuje NOPASSWD instalowane przez OKay DE).
+SAFE_SUDOERS_TEXT = "%wheel ALL=(ALL:ALL) ALL\n"
+OKAY_DE_SUDOERS_NAME = "99-okay-de"
+OKAY_DE_POLKIT_NAME = "99-okay-de.rules"
+
+# Zawezona regula Polkit: bez pytania o haslo tylko zasilanie, profile energii i siec
+# dla lokalnej, aktywnej sesji uzytkownika z grupy wheel. Wszystko inne (np. pkexec)
+# przechodzi do domyslnych regul, ktore wymagaja hasla administratora.
+SAFE_POLKIT_RULES_TEXT = """/* OKsavi Linux / OKay DE - zawezone uprawnienia Polkit dla grupy wheel.
+ * Bez hasla: wylaczanie/restart/uspienie, profile zasilania i NetworkManager,
+ * wylacznie dla lokalnej i aktywnej sesji. Pozostale akcje wymagaja hasla.
+ */
+polkit.addRule(function(action, subject) {
+    if (!subject.isInGroup("wheel") || !subject.local || !subject.active) {
+        return polkit.Result.NOT_HANDLED;
+    }
+    var allowed = [
+        "org.freedesktop.login1.power-off",
+        "org.freedesktop.login1.power-off-multiple-sessions",
+        "org.freedesktop.login1.reboot",
+        "org.freedesktop.login1.reboot-multiple-sessions",
+        "org.freedesktop.login1.suspend",
+        "org.freedesktop.login1.suspend-multiple-sessions",
+        "org.freedesktop.login1.hibernate",
+        "org.freedesktop.login1.hibernate-multiple-sessions",
+        "net.hadess.PowerProfiles.switch-profile",
+        "net.hadess.PowerProfiles.hold-profile",
+        "org.freedesktop.UPower.PowerProfiles.switch-profile",
+        "org.freedesktop.UPower.PowerProfiles.hold-profile"
+    ];
+    if (allowed.indexOf(action.id) >= 0) {
+        return polkit.Result.YES;
+    }
+    if (action.id.indexOf("org.freedesktop.NetworkManager.") === 0) {
+        return polkit.Result.YES;
+    }
+    return polkit.Result.NOT_HANDLED;
+});
+"""
+
+# Pliki integracji z KDE Plasma - instalowane wylacznie przy wyborze pulpitu KDE.
+KDE_ONLY_FILES = [
+    ("/usr/local/bin/oksavi-plasma-pin", "usr/local/bin/oksavi-plasma-pin", 0o755),
+    ("/usr/share/plasma/shells/org.kde.plasma.desktop/contents/updates/oksavi-pin-browser-installer.js", "usr/share/plasma/shells/org.kde.plasma.desktop/contents/updates/oksavi-pin-browser-installer.js", 0o644),
+    ("/etc/xdg/autostart/oksavi-plasma-pin.desktop", "etc/xdg/autostart/oksavi-plasma-pin.desktop", 0o644),
+    ("/usr/local/share/oksavi/pin-browser-installer.js", "usr/local/share/oksavi/pin-browser-installer.js", 0o644),
+    ("/etc/xdg/baloofilerc", "etc/xdg/baloofilerc", 0o644),
+]
+
+# Sterowniki NVIDIA (wymagaja Internetu - nie sa wbudowane w nosnik).
+# Uwaga: Arch Linux udostepnia w oficjalnych repozytoriach juz tylko moduly "open"
+# (nvidia-open-dkms) - obsluguja one karty od serii GTX 16xx / RTX 20xx (Turing) wzwyz.
+# Starsze karty (Pascal i wczesniejsze) pozostaja na otwartym sterowniku nouveau.
+NVIDIA_PROFILES = {
+    "none": {
+        "name": "Brak (sterownik otwarty nouveau / Mesa)",
+        "packages": [],
+    },
+    "nvidia-open": {
+        "name": "NVIDIA nvidia-open-dkms (GTX 16xx / RTX 20xx i nowsze)",
+        "packages": ["nvidia-open-dkms", "nvidia-utils", "lib32-nvidia-utils", "nvidia-settings"],
+    },
+}
+
+# Uklad klawiatury: id (XKB) -> (nazwa w menu, keymapa konsoli).
+KEYBOARDS = {
+    "pl": ("Polski (programisty)", "pl"),
+    "us": ("Angielski (USA)", "us"),
+    "gb": ("Angielski (Wielka Brytania)", "uk"),
+    "de": ("Niemiecki", "de-latin1"),
+    "fr": ("Francuski", "fr"),
+    "es": ("Hiszpanski", "es"),
+}
+
+XORG_KEYBOARD_TEXT = (
+    "Section \"InputClass\"\n"
+    "    Identifier \"system-keyboard\"\n"
+    "    MatchIsKeyboard \"on\"\n"
+    "    Option \"XkbLayout\" \"{layout}\"\n"
+    "EndSection\n"
+)
+
+
+def console_keymap(layout):
+    return KEYBOARDS.get(layout, KEYBOARDS["pl"])[1]
+
+
+def set_keyboard(state, layout):
+    """Zmienia uklad od razu takze w konsoli instalatora. Haslo wpisane innym ukladem mogloby
+    oznaczac inne znaki, wiec po zmianie ukladu trzeba je podac jeszcze raz."""
+    if layout == state["kb_layout"]:
+        return
+    state["kb_layout"] = layout
+    subprocess.run(["loadkeys", console_keymap(layout)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    if state["password"]:
+        state["password"] = ""
+        print(f"\n  {G_BRIGHT}[!] Uklad klawiatury sie zmienil - ustaw haslo konta jeszcze raz.{RESET}")
+        time.sleep(2.5)
+
+
+def menu_keyboard(state):
+    print_header("Uklad klawiatury (konsola, pulpit i ekran logowania)")
+    ids = list(KEYBOARDS)
+    for num, layout in enumerate(ids, start=1):
+        mark = f" {G_BG} WYBRANY {RESET}" if state["kb_layout"] == layout else ""
+        print(f"    {G_BRIGHT}{num}){RESET} {WHITE}{KEYBOARDS[layout][0]}{RESET}{mark}")
+    print(f"    {G_BRIGHT}0){RESET} {WHITE}Wroc{RESET}\n")
+    while True:
+        try:
+            choice = input(f"  {G_BRIGHT}-> Twoj wybor [sam Enter = bez zmian]: {RESET}").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return
+        if choice in ("", "0", "b"):
+            return
+        if choice.isdigit() and 1 <= int(choice) <= len(ids):
+            state["kb_chosen"] = True
+            set_keyboard(state, ids[int(choice) - 1])
+            generate_install_configs(state)
+            return
+        print(f"  {G_BRIGHT}[!] Wpisz numer z listy.{RESET}")
+
+
+class InstallError(Exception):
+    """Krytyczny blad instalacji - przerywa proces z czytelnym komunikatem."""
+
+
+def clear_screen():
+    os.system("clear")
+
+
+def print_header(subtitle=""):
+    clear_screen()
+    print(f"  {G_BRIGHT}=============================================================================={RESET}")
+    print(f"   {G_BRIGHT}OKsavi Linux{RESET} - {WHITE}Przyjazny Instalator Systemu Krok po Kroku{RESET}")
+    print(f"  {G_BRIGHT}=============================================================================={RESET}")
+    if subtitle:
+        print(f"  {G_BG} ETAP {RESET} {WHITE}{subtitle}{RESET}")
+        print(f"  {G_DARK}------------------------------------------------------------------------------{RESET}\n")
+    else:
+        print()
+
+
+# Wynik sprawdzenia sieci jest zapamietywany, zeby odswiezanie menu nie blokowalo sie
+# w trybie offline. force=True wymusza swiezy test (przed krokami wymagajacymi sieci).
+_NET_CHECK_TTL_SEC = 15.0
+_NET_CHECK_TIMEOUT_SEC = 0.8
+_NET_PROBES = (("1.1.1.1", 443), ("8.8.8.8", 53))
+_net_cache = {"ok": False, "ts": None}
+
+
+def invalidate_internet_cache():
+    _net_cache["ts"] = None
+
+
+def check_internet(force=False):
+    now = time.monotonic()
+    if not force and _net_cache["ts"] is not None and now - _net_cache["ts"] < _NET_CHECK_TTL_SEC:
+        return _net_cache["ok"]
+    ok = False
+    for host, port in _NET_PROBES:
+        try:
+            with socket.create_connection((host, port), timeout=_NET_CHECK_TIMEOUT_SEC):
+                ok = True
+                break
+        except OSError:
+            continue
+    _net_cache["ok"] = ok
+    _net_cache["ts"] = time.monotonic()
+    return ok
+
+
+def run_wifi_tool():
+    subprocess.run(["/usr/local/bin/oksavi-wifi", "--from-installer"], check=False)
+    invalidate_internet_cache()
+
+
+def is_uefi_system():
+    return Path("/sys/firmware/efi").exists()
+
+
+def run_critical(cmd, desc, **kwargs):
+    """Uruchamia krytyczny krok instalacji. Blad zglasza wyjatek InstallError."""
+    try:
+        res = subprocess.run(cmd, check=False, **kwargs)
+    except OSError as exc:
+        raise InstallError(f"{desc}: nie mozna uruchomic polecenia ({exc})") from exc
+    if res.returncode != 0:
+        raise InstallError(f"{desc} (kod bledu {res.returncode})")
+    return res
+
+
+def run_optional(cmd, desc):
+    """Uruchamia krok niekrytyczny - blad jest tylko zglaszany jako ostrzezenie."""
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        ok = res.returncode == 0
+    except OSError:
+        ok = False
+    if not ok:
+        print(f"  {G_DARK}[ostrzezenie] Nie powiodlo sie: {desc}{RESET}", flush=True)
+    return ok
+
+
+def detect_virtualbox():
+    """True, gdy instalator dziala w maszynie VirtualBox (systemd-detect-virt zwraca 'oracle')."""
+    try:
+        res = subprocess.run(["systemd-detect-virt", "--vm"], capture_output=True, text=True, check=False)
+    except OSError:
+        return False
+    return res.stdout.strip() == "oracle"
+
+
+def detect_nvidia_gpu():
+    """Zwraca True, jesli w komputerze jest karta graficzna NVIDIA (vendor 0x10de, klasa 0x03xxxx)."""
+    for dev in Path("/sys/bus/pci/devices").glob("*"):
+        try:
+            vendor = (dev / "vendor").read_text(encoding="utf-8").strip().lower()
+            dev_class = (dev / "class").read_text(encoding="utf-8").strip().lower()
+        except OSError:
+            continue
+        if vendor == "0x10de" and dev_class.startswith("0x03"):
+            return True
+    return False
+
+
+def _kernel_cmdline_params():
+    params = {}
+    try:
+        for item in Path("/proc/cmdline").read_text(encoding="utf-8").split():
+            if "=" in item:
+                key, val = item.split("=", 1)
+                params[key] = val
+    except OSError:
+        pass
+    return params
+
+
+def _lsblk_json(args):
+    res = subprocess.run(["lsblk", "-J", *args], capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        return []
+    try:
+        return json.loads(res.stdout).get("blockdevices", []) or []
+    except ValueError:
+        return []
+
+
+def _parent_disks_of(dev_path):
+    """Zwraca zbior dyskow fizycznych (/dev/sdX, /dev/nvmeXnY), na ktorych lezy dane urzadzenie.
+    Dziala rowniez dla urzadzen device-mapper (Ventoy) i petli loop (lsblk -s odwraca drzewo)."""
+    disks = set()
+    for row in _lsblk_json(["-s", "-l", "-p", "-o", "NAME,TYPE", dev_path]):
+        if (row.get("type") or "").lower() == "disk" and row.get("name"):
+            disks.add(row["name"])
+    return disks
+
+
+def get_live_media_disks():
+    """Wykrywa dyski, z ktorych uruchomiono nosnik live - nigdy nie wolno ich formatowac.
+
+    Zrodla (dzialaja tez przy copytoram, gdy /run/archiso/bootmnt jest juz odmontowany):
+      - UUID / etykieta ISO z linii polecen jadra (archisosearchuuid, archisolabel, archisodevice),
+      - img_dev (rozruch obrazu ISO z pliku przez GRUB loopback),
+      - zrodlo montowania /run/archiso/bootmnt (jesli nadal zamontowany),
+      - partycje Ventoy (etykiety "Ventoy" / "VTOYEFI") oraz urzadzenia /dev/mapper/ventoy*.
+    """
+    params = _kernel_cmdline_params()
+    iso_uuid = params.get("archisosearchuuid", "")
+    iso_label = params.get("archisolabel", "")
+    candidates = set()
+
+    for key in ("archisodevice", "img_dev"):
+        val = params.get(key, "")
+        if not val:
+            continue
+        if val.startswith(("UUID=", "LABEL=", "PARTUUID=", "PARTLABEL=")):
+            res = subprocess.run(["blkid", "-o", "device", "-t", val], capture_output=True, text=True, check=False)
+            candidates.update(line.strip() for line in res.stdout.splitlines() if line.strip())
+        elif val.startswith("/dev/"):
+            candidates.add(val)
+
+    res_mnt = subprocess.run(["findmnt", "-n", "-o", "SOURCE", "/run/archiso/bootmnt"], capture_output=True, text=True, check=False)
+    if res_mnt.returncode == 0 and res_mnt.stdout.strip():
+        candidates.add(res_mnt.stdout.strip().split("[", 1)[0])
+
+    for row in _lsblk_json(["-l", "-p", "-o", "NAME,UUID,LABEL,TYPE"]):
+        name = row.get("name") or ""
+        uuid = row.get("uuid") or ""
+        label = row.get("label") or ""
+        if (iso_uuid and uuid == iso_uuid) or (iso_label and label == iso_label):
+            candidates.add(name)
+        elif label in ("Ventoy", "VTOYEFI") or name.startswith("/dev/mapper/ventoy"):
+            candidates.add(name)
+
+    live_disks = set()
+    for cand in candidates:
+        if cand and Path(cand).exists():
+            live_disks |= _parent_disks_of(cand)
+    return live_disks
+
+
+def partition_paths_for_disk(disk_path, uefi):
+    needs_p = any(disk_path.startswith(prefix) for prefix in ("/dev/nvme", "/dev/mmcblk", "/dev/loop"))
+    sep = "p" if needs_p else ""
+    if uefi:
+        return f"{disk_path}{sep}1", f"{disk_path}{sep}2"
+    return None, f"{disk_path}{sep}1"
+
+
+def get_disks_lsblk():
+    disks = []
+    live_disks = get_live_media_disks()
+
+    res = subprocess.run(
+        ["lsblk", "-d", "-n", "-o", "NAME,SIZE,TYPE,MODEL"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        return disks
+
+    excluded_tokens = ("loop", "rom", "sr", "airoll", "archiso", "zram", "ram", "fd")
+
+    for raw_line in res.stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 3)
+        if len(parts) < 3:
+            continue
+        name = parts[0].strip()
+        size = parts[1].strip()
+        dev_type = parts[2].strip().lower()
+        model = parts[3].strip() if len(parts) > 3 else "Dysk twardy"
+
+        if dev_type != "disk":
+            continue
+        lower_name = name.lower()
+        lower_model = model.lower()
+        if any(lower_name.startswith(tok) for tok in excluded_tokens):
+            continue
+        if any(tok in lower_model for tok in ("archiso", "airoll", "cd-rom", "dvd")):
+            continue
+
+        full_path = f"/dev/{name}"
+        if full_path in live_disks:
+            continue
+
+        disks.append(
+            {
+                "name": name,
+                "path": full_path,
+                "size": size,
+                "type": dev_type,
+                "model": model,
+            }
+        )
+
+    return disks
+
+
+def select_disk_tui(state):
+    while True:
+        print_header("Wybor dysku, na ktorym zainstalujemy system")
+        disks = get_disks_lsblk()
+
+        if disks and not state["disk"]:
+            state["disk"] = disks[0]["path"]
+            state["disk_size"] = disks[0]["size"]
+            state["disk_model"] = disks[0]["model"]
+
+        print(f"  Wybierz dysk twardy, na ktorym ma zostac zainstalowany OKsavi Linux.")
+        print(f"  {G_DARK}Uwaga: Wybrany dysk zostanie sformatowany i przygotowany pod nowy system.{RESET}\n")
+        print(f"  {G_BRIGHT}Znalezione dyski w Twoim komputerze:{RESET}")
+        print(f"  {G_DARK}------------------------------------------------------------------------------{RESET}")
+        if not disks:
+            print(f"    {WHITE}[!] Nie wykryto zadnego dysku twardego.{RESET}")
+            print(f"        Jesli uzywasz VirtualBox, upewnij sie ze dodales wirtualny dysk twardy.")
+        else:
+            for idx, d in enumerate(disks, start=1):
+                current_mark = f" {G_BG} AKTUALNIE WYBRANY {RESET}" if state["disk"] == d["path"] else ""
+                print(
+                    f"    {G_BRIGHT}{idx}){RESET} {WHITE}Dysk {d['name']} (Pojemnosc: {d['size']}){RESET} - {d['model']}{current_mark}"
+                )
+        print(f"  {G_DARK}------------------------------------------------------------------------------{RESET}\n")
+
+        if state["filesystem"] == "btrfs":
+            fs_info = "Btrfs (Zalecany - posiada automatyczne kopie zapasowe systemu)"
+        else:
+            fs_info = "Ext4 (Klasyczny, prosty system plikow)"
+
+        print(f"  {G_BRIGHT}Dostepne opcje:{RESET}")
+        if disks:
+            print(f"    {G_BRIGHT}[1-{len(disks)} lub Enter]{RESET} {WHITE}Wybierz ten dysk i przejdz dalej{RESET} {G_BG} ZATWIERDZ {RESET}")
+        print(f"    {G_BRIGHT}[F]{RESET}             Rodzaj systemu plikow: {WHITE}{fs_info}{RESET}")
+        print(f"    {G_BRIGHT}[R]{RESET}             Odswiez liste dyskow")
+        print(f"    {G_BRIGHT}[0]{RESET}             {WHITE}Wroc do menu glownego{RESET}\n")
+
+        try:
+            choice = input(f"  {G_BRIGHT}-> Wpisz numer dysku [Nacisnij sam Enter = wybierz dysk nr 1 / 0 = Powrot]: {RESET}").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return False
+
+        if choice in ("0", "b", "q"):
+            return False
+        if choice == "r":
+            continue
+        if choice == "f":
+            state["filesystem"] = "ext4" if state["filesystem"] == "btrfs" else "btrfs"
+            generate_install_configs(state)
+            continue
+
+        if choice == "" and disks:
+            chosen = disks[0]
+            for d in disks:
+                if d["path"] == state["disk"]:
+                    chosen = d
+                    break
+            state["disk"] = chosen["path"]
+            state["disk_size"] = chosen["size"]
+            state["disk_model"] = chosen["model"]
+            generate_install_configs(state)
+            return True
+
+        if choice.isdigit():
+            num = int(choice)
+            if 1 <= num <= len(disks):
+                chosen = disks[num - 1]
+                state["disk"] = chosen["path"]
+                state["disk_size"] = chosen["size"]
+                state["disk_model"] = chosen["model"]
+                generate_install_configs(state)
+                return True
+
+        print(f"  {G_BRIGHT}[!] Nie rozpoznano wyboru. Wpisz numer dysku z listy lub 0.{RESET}")
+        time.sleep(1.0)
+
+
+OKAY_DE_ALPHA_NOTICE = (
+    "OKay DE to autorski kompozytor Wayland OKsavi (Rust + Smithay), ktory jest w aktywnym\n"
+    "  rozwoju (wersja Alpha/Beta). Przeznaczony dla zaawansowanych uzytkownikow i testerow:\n"
+    "  moga wystepowac bledy, brakujace funkcje i zmiany zachowania miedzy wersjami.\n"
+    "  Instaluje sie bez Internetu z kopii na nosniku. Do codziennej pracy wybierz KDE Plasma."
+)
+
+
+def confirm_okay_de_alpha():
+    """Krotka informacja o statusie OKay DE i potwierdzenie wyboru (Enter = tak)."""
+    print(f"\n  {G_BRIGHT}[i] {WHITE}{DESKTOP_PROFILES['okay-de']['name']}{RESET}")
+    print(f"  {OKAY_DE_ALPHA_NOTICE}\n")
+    try:
+        ans = input(f"  {G_BRIGHT}-> Wybrac OKay DE mimo to? [Enter = Tak / n = Nie]: {RESET}").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return ans in ("", "t", "tak", "y", "yes")
+
+
+def menu_desktop(state):
+    while True:
+        print_header("Wybor wygladu pulpitu (Srodowisko graficzne)")
+        current_id = state.get("desktop", "kde")
+        net_ok = check_internet()
+
+        print(f"  Wybierz jak ma wygladac Twoj pulpit po uruchomieniu komputera:\n")
+
+        options_order = [("1", "kde"), ("2", "gnome"), ("3", "xfce"), ("4", "none")]
+        for num_str, desk_id in options_order:
+            prof = DESKTOP_PROFILES[desk_id]
+            active_tag = f" {G_BG} WYBRANY {RESET}" if current_id == desk_id else ""
+            rec_tag = f" {G_BG} ZALECANE {RESET}" if desk_id == "kde" else ""
+            print(f"    {G_BRIGHT}{num_str}){RESET} {WHITE}{prof['name']}{RESET}{rec_tag} ({G_BRIGHT}{prof['badge']}{RESET}){active_tag}")
+            print(f"      {prof['short_desc']}\n")
+
+        print(f"  {G_DARK}------------------------------------------------------------------------------{RESET}")
+        if not net_ok:
+            print(f"  {G_BRIGHT}Uwaga:{RESET} Brak Internetu. {WHITE}KDE Plasma{RESET}, GNOME i Xfce sa pobierane z sieci -")
+            print(f"  polacz sie najpierw z Wi-Fi (menu glowne, opcja 1). Bez sieci mozna zainstalowac")
+            print(f"  system bez pulpitu (CLI).")
+            print(f"  {G_DARK}------------------------------------------------------------------------------{RESET}")
+        print(f"    {G_BRIGHT}[0]{RESET} {WHITE}Wroc do menu glownego{RESET}\n")
+
+        try:
+            choice = input(f"  {G_BRIGHT}-> Wybierz pulpit [Enter = 1 (KDE Plasma) / 2 = GNOME / 3 = Xfce / 4 = Brak (CLI) / 0 = Powrot]: {RESET}").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return
+
+        if choice in ("0", "b", "q"):
+            return
+        picked = {"": "kde", "1": "kde", "2": "gnome", "3": "xfce", "4": "none"}.get(choice)
+        if picked:
+            state["desktop"] = picked
+            generate_install_configs(state)
+            return
+
+        print(f"  {G_BRIGHT}[!] Wpisz 1 (KDE Plasma), 2 (GNOME), 3 (Xfce), 4 (Brak/CLI) lub 0.{RESET}")
+        time.sleep(1.0)
+
+
+def menu_nvidia(state):
+    while True:
+        print_header("Sterowniki karty graficznej NVIDIA")
+        has_nvidia = detect_nvidia_gpu()
+        current = state.get("nvidia", "none")
+        if has_nvidia:
+            print(f"  {G_BRIGHT}Wykryto karte graficzna NVIDIA w tym komputerze.{RESET}\n")
+        else:
+            print(f"  {WHITE}Nie wykryto karty graficznej NVIDIA - zalecamy opcje 1 (Brak).{RESET}\n")
+
+        options = [("1", "none"), ("2", "nvidia-open")]
+        for num_str, prof_id in options:
+            active_tag = f" {G_BG} WYBRANY {RESET}" if current == prof_id else ""
+            print(f"    {G_BRIGHT}{num_str}){RESET} {WHITE}{NVIDIA_PROFILES[prof_id]['name']}{RESET}{active_tag}")
+        print()
+        print(f"  {G_DARK}Opcja 2 wymaga polaczenia z Internetem (sterownik jest pobierany podczas instalacji).{RESET}")
+        print(f"  {G_DARK}Karty starsze niz GTX 16xx (np. GTX 10xx i wczesniejsze) nie sa obslugiwane przez{RESET}")
+        print(f"  {G_DARK}sterownik z oficjalnych repozytoriow - dla nich wybierz opcje 1 (nouveau).{RESET}\n")
+        print(f"    {G_BRIGHT}[0]{RESET} {WHITE}Wroc{RESET}\n")
+
+        try:
+            choice = input(f"  {G_BRIGHT}-> Twoj wybor [1 = Brak / 2 = nvidia-open-dkms / 0 = Powrot]: {RESET}").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return
+        if choice in ("0", "b", "q", ""):
+            return
+        if choice == "1":
+            state["nvidia"] = "none"
+            generate_install_configs(state)
+            return
+        if choice == "2":
+            state["nvidia"] = "nvidia-open"
+            generate_install_configs(state)
+            return
+        print(f"  {G_BRIGHT}[!] Wpisz 1, 2 lub 0.{RESET}")
+        time.sleep(1.0)
+
+
+def generate_install_configs(state):
+    desk_id = state.get("desktop", "kde")
+    desk_prof = DESKTOP_PROFILES.get(desk_id, DESKTOP_PROFILES["kde"])
+
+    config_payload = {
+        "disk": state["disk"],
+        "disk_size": state["disk_size"],
+        "disk_model": state["disk_model"],
+        "wipe": True,
+        "filesystem": state["filesystem"],
+        "bootloader": "grub-install",
+        "kernel": ["linux-lts", "linux-lts-headers"],
+        "ignored_packages": ["linux", "linux-headers"],
+        "hostname": state["hostname"],
+        "timezone": state["timezone"],
+        "kb_layout": state["kb_layout"],
+        "sys_locale": state["sys_locale"],
+        "desktop": desk_id,
+        "display_manager": desk_prof["display_manager"],
+        "nvidia": state.get("nvidia", "none"),
+        "root_account": "locked",
+        "swap_zram": True,
+        "oomd": True,
+        "user": {
+            "username": state["username"],
+            "sudo": True,
+        },
+    }
+
+    # Konto root jest blokowane (passwd -l root) - administracja wylacznie przez sudo z haslem uzytkownika.
+    creds_payload = {
+        "users": [
+            {
+                "username": state["username"],
+                "password": state["password"],
+                "sudo": True,
+            }
+        ],
+    }
+
+    try:
+        CONFIG_PATH.write_text(json.dumps(config_payload, indent=2), encoding="utf-8")
+        write_private_file(CREDS_PATH, json.dumps(creds_payload, indent=2))
+    except OSError:
+        pass
+
+
+def write_private_file(path, text):
+    """Zapisuje plik z uprawnieniami 0600 od chwili utworzenia (haslo nigdy nie lezy w pliku 0644).
+    O_NOFOLLOW chroni przed podstawionym symlinkiem w /tmp."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = None
+            f.write(text)
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def validate_username(val):
+    cleaned = val.strip()
+    if not cleaned or not cleaned[0].isalpha() or not all(c.islower() or c.isdigit() or c in ("_", "-") for c in cleaned):
+        return False, "Nazwa powinna zaczynac sie od malej litery i zawierac tylko male litery lub cyfry (bez spacji)."
+    if cleaned == "root":
+        return False, "Nazwa 'root' jest zarezerwowana dla systemu. Wpisz swoje imie lub pseudonim (np. jan, anna, oksavi)."
+    return True, ""
+
+
+def menu_language(state):
+    print_header("Wybor jezyka i ukladu klawiatury")
+    print(f"  Wybierz jezyk, w ktorym ma dzialac Twoj zainstalowany system:\n")
+    print(f"    {G_BRIGHT}1){RESET} {WHITE}Jezyk polski{RESET}    (polskie znaki, klawiatura polska, czas warszawski) {G_BG} DOMYSLNE {RESET}")
+    print(f"    {G_BRIGHT}2){RESET} {WHITE}Jezyk angielski{RESET} (English US, klawiatura amerykanska)")
+    print(f"    {G_BRIGHT}0){RESET} {WHITE}Wroc do menu glownego{RESET}\n")
+
+    while True:
+        try:
+            choice = input(f"  {G_BRIGHT}-> Twoj wybor [Nacisnij sam Enter = Polski / 2 = Angielski / 0 = Powrot]: {RESET}").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return
+        if choice in ("0", "b"):
+            return
+        if choice in ("", "1"):
+            state["sys_locale"] = "pl_PL.UTF-8"
+            state["timezone"] = "Europe/Warsaw"
+            if not state.get("kb_chosen"):
+                set_keyboard(state, "pl")
+            generate_install_configs(state)
+            return
+        if choice == "2":
+            state["sys_locale"] = "en_US.UTF-8"
+            state["timezone"] = "UTC"
+            if not state.get("kb_chosen"):
+                set_keyboard(state, "us")
+            generate_install_configs(state)
+            return
+        print(f"  {G_BRIGHT}[!] Wpisz 1, 2 lub 0.{RESET}")
+
+
+def menu_user_account(state):
+    print_header("Tworzenie Twojego konta uzytkownika")
+    print(f"  Podaj nazwe swojego konta oraz haslo, ktorym bedziesz logowac sie do pulpitu")
+    print(f"  po wlaczeniu komputera.")
+    print(f"  {G_DARK}(Jesli nacisniesz sam Enter przy nazwie, uzyjemy domyslnej nazwy: {state['username']}){RESET}")
+    print(f"  {G_DARK}To samo haslo bedzie wymagane przy zadaniach administracyjnych (sudo).{RESET}")
+    print(f"  {G_DARK}Konto 'root' zostanie zablokowane ze wzgledow bezpieczenstwa.{RESET}")
+    print(f"  Wpisz {WHITE}0{RESET}, jesli chcesz wrocic do menu glownego.\n")
+
+    while True:
+        try:
+            raw_user = input(f"  {G_BRIGHT}-> Twoja nazwa uzytkownika (male litery) [Enter = {state['username']}]: {RESET}").strip()
+        except (EOFError, KeyboardInterrupt):
+            return False
+        if raw_user in ("0", "b", "B"):
+            return False
+        if not raw_user:
+            raw_user = state["username"]
+        ok, err_msg = validate_username(raw_user)
+        if not ok:
+            print(f"  {G_BRIGHT}[!] {err_msg}{RESET}")
+            continue
+        break
+
+    print(f"\n  {G_DARK}Wskazowka: Podczas wpisywania hasla na ekranie ze wzgledow bezpieczenstwa{RESET}")
+    print(f"  {G_DARK}nie pojawiaja sie gwiazdki ani litery. Po prostu wpisz haslo i nacisnij Enter.{RESET}\n")
+    while True:
+        try:
+            pw1 = getpass.getpass(f"  {G_BRIGHT}-> Wymysl haslo dla konta '{WHITE}{raw_user}{G_BRIGHT}': {RESET}")
+            if not pw1:
+                print(f"  {G_BRIGHT}[!] Haslo nie moze byc puste. Wpisz chociaz kilka znakow.{RESET}")
+                continue
+            pw2 = getpass.getpass(f"  {G_BRIGHT}-> Powtorz to samo haslo dla pewnosci: {RESET}")
+        except (EOFError, KeyboardInterrupt):
+            return False
+        if pw1 == pw2:
+            state["username"] = raw_user
+            state["password"] = pw1
+            generate_install_configs(state)
+            return True
+        print(f"  {G_BRIGHT}[!] Wpisane hasla roznia sie od siebie. Sprobuj wpisac je jeszcze raz.{RESET}\n")
+
+
+def prepare_pacman_locks():
+    db_lock = Path("/var/lib/pacman/db.lck")
+    if db_lock.exists():
+        pgrep = subprocess.run(["pgrep", "-x", "pacman"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        if pgrep.returncode != 0:
+            try:
+                db_lock.unlink()
+            except OSError:
+                pass
+
+    for _ in range(10):
+        res = subprocess.run(
+            ["systemctl", "is-active", "pacman-init.service"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.stdout.strip() != "activating":
+            break
+        time.sleep(1.5)
+
+
+def prepare_network_and_mirrors_for_chroot(target_root):
+    resolv_src = Path("/etc/resolv.conf")
+    resolv_dst = target_root / "etc" / "resolv.conf"
+    try:
+        if resolv_dst.is_symlink() or resolv_dst.exists():
+            resolv_dst.unlink()
+        existing_dns = ""
+        if resolv_src.is_file():
+            existing_dns = resolv_src.read_text(encoding="utf-8", errors="ignore")
+        if "1.1.1.1" not in existing_dns:
+            existing_dns = existing_dns.rstrip() + "\nnameserver 1.1.1.1\nnameserver 8.8.8.8\n"
+        resolv_dst.write_text(existing_dns.lstrip(), encoding="utf-8")
+    except OSError:
+        pass
+
+    mirrorlist_dst = target_root / "etc" / "pacman.d" / "mirrorlist"
+    try:
+        mirrorlist_dst.parent.mkdir(parents=True, exist_ok=True)
+        old_mirrors = ""
+        if mirrorlist_dst.is_file():
+            old_mirrors = mirrorlist_dst.read_text(encoding="utf-8", errors="ignore")
+        reliable_header = (
+            "Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch\n"
+            "Server = https://mirror.rackspace.com/archlinux/$repo/os/$arch\n"
+        )
+        if "geo.mirror.pkgbuild.com" not in old_mirrors:
+            mirrorlist_dst.write_text(reliable_header + old_mirrors, encoding="utf-8")
+    except OSError:
+        pass
+
+    host_gnupg = Path("/etc/pacman.d/gnupg")
+    target_gnupg = target_root / "etc" / "pacman.d" / "gnupg"
+    if not (host_gnupg / "pubring.gpg").exists():
+        subprocess.run(["pacman-key", "--init"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        subprocess.run(["pacman-key", "--populate", "archlinux"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    if (host_gnupg / "pubring.gpg").exists():
+        try:
+            if target_gnupg.exists():
+                shutil.rmtree(target_gnupg, ignore_errors=True)
+            shutil.copytree(host_gnupg, target_gnupg, symlinks=True)
+        except OSError:
+            pass
+
+
+def clean_live_iso_artifacts(target_root):
+    to_remove = [
+        target_root / "etc" / "mkinitcpio.conf.d" / "archiso.conf",
+        target_root / "etc" / "systemd" / "system" / "getty@tty1.service.d" / "autologin.conf",
+        target_root / "etc" / "systemd" / "system" / "getty@tty1.service.d",
+        target_root / "etc" / "systemd" / "system" / "choose-mirror.service",
+        target_root / "etc" / "systemd" / "system" / "multi-user.target.wants" / "choose-mirror.service",
+        target_root / "etc" / "systemd" / "system" / "pacman-init.service",
+        target_root / "etc" / "systemd" / "system" / "multi-user.target.wants" / "pacman-init.service",
+        target_root / "etc" / "systemd" / "system" / "etc-pacman.d-gnupg.mount",
+        target_root / "etc" / "systemd" / "system" / "livecd-talk.service",
+        target_root / "etc" / "systemd" / "system" / "multi-user.target.wants" / "livecd-talk.service",
+        target_root / "etc" / "systemd" / "system" / "multi-user.target.wants" / "systemd-networkd.service",
+        target_root / "etc" / "systemd" / "system" / "sockets.target.wants" / "systemd-networkd.socket",
+        target_root / "etc" / "systemd" / "system" / "network-online.target.wants" / "systemd-networkd-wait-online.service",
+        target_root / "etc" / "systemd" / "system" / "dbus-org.freedesktop.network1.service",
+        target_root / "etc" / "systemd" / "network" / "20-ethernet.network",
+        target_root / "etc" / "systemd" / "network" / "20-wlan.network",
+        target_root / "etc" / "systemd" / "network" / "20-wwan.network",
+        target_root / "etc" / "systemd" / "journald.conf.d" / "volatile-storage.conf",
+        target_root / "etc" / "systemd" / "logind.conf.d" / "do-not-suspend.conf",
+        target_root / "etc" / "systemd" / "system-generators" / "systemd-gpt-auto-generator",
+        target_root / "etc" / "ssh" / "sshd_config.d" / "10-archiso.conf",
+        target_root / "root" / ".zlogin",
+        target_root / "root" / ".bash_profile",
+        target_root / "root" / ".automated_script.sh",
+        target_root / "etc" / "systemd" / "system" / "sockets.target.wants" / "sshd.socket",
+        target_root / "usr" / "local" / "share" / "oksavi" / "okay-de",
+        target_root / "etc" / "systemd" / "system" / "systemd-networkd-wait-online.service",
+        target_root / "etc" / "systemd" / "system" / "NetworkManager-wait-online.service",
+        target_root / "etc" / "systemd" / "system" / "systemd-time-wait-sync.service",
+        target_root / "etc" / "systemd" / "system" / "systemd-coredump-register.service",
+        target_root / "etc" / "systemd" / "system" / "default.target",
+        target_root / "etc" / "systemd" / "system" / "sddm.service",
+        target_root / "etc" / "systemd" / "system" / "display-manager.service",
+        target_root / "etc" / "sddm.conf.d",
+    ]
+    for item in to_remove:
+        try:
+            if item.is_symlink() or item.is_file():
+                item.unlink()
+            elif item.is_dir():
+                shutil.rmtree(item, ignore_errors=True)
+        except OSError:
+            pass
+
+    try:
+        (target_root / "etc" / "machine-id").write_text("", encoding="utf-8")
+        subprocess.run(["arch-chroot", str(target_root), "systemd-machine-id-setup"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        mkinit_conf = target_root / "etc" / "mkinitcpio.conf"
+        mkinit_conf.write_text(MKINITCPIO_CONF_TEXT, encoding="utf-8")
+        preset_dir = target_root / "etc" / "mkinitcpio.d"
+        preset_dir.mkdir(parents=True, exist_ok=True)
+        (preset_dir / "linux-lts.preset").write_text(LINUX_LTS_PRESET_TEXT, encoding="utf-8")
+    except OSError:
+        pass
+
+
+def install_base_system_from_iso(target_root):
+    source_dir = "/"
+
+    print(f"  {G_DARK}Kopiowanie systemu bazowego OKsavi Linux (linux-lts + narzedzia) z nosnika ISO...{RESET}", flush=True)
+    print(f"  {G_DARK}(Ten etap dziala w 100% lokalnie i nie wymaga polaczenia z Internetem){RESET}\n", flush=True)
+
+    rsync_cmd = [
+        "rsync",
+        "-aAX",
+        "--info=progress2",
+        "--exclude=/dev/*",
+        "--exclude=/proc/*",
+        "--exclude=/sys/*",
+        "--exclude=/tmp/*",
+        "--exclude=/run/*",
+        "--exclude=/mnt/*",
+        "--exclude=/media/*",
+        "--exclude=/lost+found",
+        "--exclude=/var/cache/pacman/pkg/*",
+        "--exclude=/var/log/journal/*",
+        source_dir,
+        f"{target_root}/",
+    ]
+    res = subprocess.run(rsync_cmd, check=False)
+    if res.returncode not in (0, 23, 24):
+        return False
+
+    for sys_dir in ("dev", "proc", "sys", "tmp", "run", "mnt"):
+        try:
+            (target_root / sys_dir).mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+    try:
+        os.chmod(target_root / "tmp", 0o1777)
+    except OSError:
+        pass
+
+    vmlinuz_dst = target_root / "boot" / "vmlinuz-linux-lts"
+    vmlinuz_dst.parent.mkdir(parents=True, exist_ok=True)
+    kernel_candidates = [
+        Path("/run/archiso/bootmnt/arch/boot/x86_64/vmlinuz-linux-lts"),
+        Path("/boot/vmlinuz-linux-lts"),
+    ]
+    for mod_vmlinuz in Path("/usr/lib/modules").glob("*/vmlinuz"):
+        kernel_candidates.append(mod_vmlinuz)
+
+    for k_src in kernel_candidates:
+        if k_src.is_file():
+            try:
+                shutil.copy2(k_src, vmlinuz_dst)
+                break
+            except OSError:
+                pass
+
+    for ucode_name in ("intel-ucode.img", "amd-ucode.img"):
+        ucode_src = Path("/run/archiso/bootmnt/arch/boot") / ucode_name
+        ucode_dst = target_root / "boot" / ucode_name
+        if ucode_src.is_file() and not ucode_dst.is_file():
+            try:
+                shutil.copy2(ucode_src, ucode_dst)
+            except OSError:
+                pass
+
+    clean_live_iso_artifacts(target_root)
+    return True
+
+
+def install_optional_desktop_packages(target_root, state):
+    desk_id = state.get("desktop", "kde")
+    desk_prof = DESKTOP_PROFILES.get(desk_id, DESKTOP_PROFILES["kde"])
+    if not desk_prof.get("requires_internet", False):
+        return True
+
+    extra_pkgs = desk_prof["extra_packages"]
+    if not extra_pkgs:
+        return True
+
+    while True:
+        print(f"\n  {G_BRIGHT}Pobieranie dodatkowego pulpitu: {WHITE}{desk_prof['name']}{G_BRIGHT}...{RESET}", flush=True)
+        prepare_network_and_mirrors_for_chroot(target_root)
+
+        db_lck = target_root / "var" / "lib" / "pacman" / "db.lck"
+        if db_lck.exists():
+            try:
+                db_lck.unlink()
+            except OSError:
+                pass
+
+        cmd = [
+            "arch-chroot",
+            str(target_root),
+            "pacman",
+            "-Syu",
+            "--noconfirm",
+            "--needed",
+            "--ignore",
+            "linux",
+            "--ignore",
+            "linux-headers",
+            *extra_pkgs,
+        ]
+        res = subprocess.run(cmd, check=False)
+        if res.returncode == 0:
+            return True
+
+        print(f"\n  {G_BRIGHT}[!] Nie udalo sie pobrac dodatkowych pakietow dla pulpitu {desk_prof['name']}.{RESET}")
+        print(f"  Sprawdz polaczenie (np. w drugiej konsoli: Alt+F2, oksavi-wifi) i sprobuj ponownie,")
+        print(f"  albo dokoncz instalacje bez pobierania pulpitu z sieci.\n")
+        print(f"    {G_BRIGHT}1){RESET} {WHITE}Sproboj pobrac pulpit {desk_prof['name']} jeszcze raz{RESET} {G_BG} ZALECANE {RESET}")
+        print(f"    {G_BRIGHT}2){RESET} {WHITE}Dokoncz bez pulpitu (CLI) - pulpit doinstalujesz pozniej{RESET}\n")
+        try:
+            ans = input(f"  {G_BRIGHT}-> Twoj wybor [Enter = 1 (Ponow) / 2 = CLI]: {RESET}").strip()
+        except (EOFError, KeyboardInterrupt):
+            ans = "2"
+        if ans in ("", "1"):
+            continue
+        state["desktop"] = "none"
+        generate_install_configs(state)
+        return True
+
+
+OKAY_DE_ISO_DIR = "/usr/local/share/oksavi/okay-de"
+
+OKAY_DE_BINARIES = ("okay-de", "okay-files", "okay-term")
+
+
+def read_okay_de_version():
+    marker = Path(OKAY_DE_ISO_DIR) / ".okay-de-commit"
+    try:
+        ver = marker.read_text(encoding="utf-8").strip()
+    except OSError:
+        ver = ""
+    if not re.fullmatch(r"[0-9a-f]{7,40}", ver):
+        print(f"  {G_DARK}[ostrzezenie] Brak poprawnego pliku .okay-de-commit - wersja OKay DE zostanie oznaczona jako 'local'.{RESET}")
+        return "local"
+    return ver
+
+
+def harden_privileges(target_root):
+    """Usuwa NOPASSWD dla grupy wheel i zaweza regule Polkit (rowniez po install.sh OKay DE)."""
+    sudoers_dir = target_root / "etc" / "sudoers.d"
+    sudoers_dir.mkdir(parents=True, exist_ok=True)
+    for name in (OKAY_DE_SUDOERS_NAME, "10-oksavi-wheel"):
+        stale = sudoers_dir / name
+        if stale.exists() or stale.is_symlink():
+            stale.unlink()
+    for sudo_file in sudoers_dir.iterdir():
+        if sudo_file.is_file() and "NOPASSWD" in sudo_file.read_text(encoding="utf-8", errors="ignore"):
+            print(f"  {G_DARK}[bezpieczenstwo] Usuwanie wpisu NOPASSWD: {sudo_file.name}{RESET}")
+            sudo_file.unlink()
+    sudoers_file = sudoers_dir / "00-installer"
+    sudoers_file.write_text(SAFE_SUDOERS_TEXT, encoding="utf-8")
+    os.chmod(sudoers_file, 0o440)
+
+    for rules_dir in (target_root / "etc" / "polkit-1" / "rules.d", target_root / "usr" / "share" / "polkit-1" / "rules.d"):
+        rules_file = rules_dir / OKAY_DE_POLKIT_NAME
+        if rules_file.exists() or rules_dir == target_root / "etc" / "polkit-1" / "rules.d":
+            rules_dir.mkdir(parents=True, exist_ok=True)
+            rules_file.write_text(SAFE_POLKIT_RULES_TEXT, encoding="utf-8")
+            os.chmod(rules_file, 0o644)
+
+    run_critical(["arch-chroot", str(target_root), "visudo", "-c"], "weryfikacja konfiguracji sudo (visudo -c)",
+                 stdout=subprocess.DEVNULL)
+
+
+def install_okay_de_environment(target_root):
+    """
+    Instalacja OKay DE (Alpha/Beta) z przypietej kopii na nosniku ISO - bez Internetu.
+    build.sh kompiluje binarki do target/release/, wiec install.sh dziala w trybie --no-build
+    i kopiuje do systemu docelowego: okay-de, okay-term, okay-files, sesje Wayland, portale,
+    motywy ikon/kursorow oraz /etc/pam.d/okay-de (zawsze uruchamiane jako root).
+    """
+    print(f"\n  {G_BRIGHT}==> Instalacja OKay DE (Alpha/Beta) z nosnika ISO...{RESET}", flush=True)
+
+    src_dir = Path(OKAY_DE_ISO_DIR)
+    if not (src_dir / "install.sh").is_file():
+        raise InstallError(f"Brak kopii OKay DE na nosniku ({OKAY_DE_ISO_DIR}/install.sh)")
+    missing = [b for b in OKAY_DE_BINARIES if not os.access(src_dir / "target" / "release" / b, os.X_OK)]
+    if missing:
+        raise InstallError(
+            f"Brak skompilowanych binarek OKay DE na nosniku ({', '.join(missing)}) - "
+            "obraz ISO trzeba zbudowac przez build.sh"
+        )
+    version = read_okay_de_version()
+    print(f"  {G_DARK}Wersja OKay DE: {version}{RESET}", flush=True)
+
+    env = dict(os.environ, OKAY_DE_VERSION=version)
+    run_critical(
+        ["bash", "./install.sh", "--no-build", f"--destdir={target_root}"],
+        "instalacja OKay DE (install.sh --no-build)",
+        cwd=str(src_dir),
+        env=env,
+    )
+
+    # install.sh z --destdir nie odswieza pamieci podrecznych w obcym systemie - robimy to w chroot.
+    run_optional(["arch-chroot", str(target_root), "gtk-update-icon-cache", "-q", "-t", "-f", "/usr/share/icons/okay-icons"],
+                 "odswiezenie pamieci ikon OKay DE")
+
+    # NOPASSWD z install.sh usuwa harden_privileges() w kroku 5.
+    return True
+
+
+def install_nvidia_drivers(target_root, state):
+    """Instaluje sterownik NVIDIA (wymaga Internetu). Blad nie przerywa instalacji -
+    system pozostaje na otwartym sterowniku nouveau, a uzytkownik dostaje komunikat."""
+    prof = NVIDIA_PROFILES.get(state.get("nvidia", "none"), NVIDIA_PROFILES["none"])
+    if not prof["packages"]:
+        return False
+    print(f"\n  {G_BRIGHT}==> Instalacja sterownika: {prof['name']}...{RESET}", flush=True)
+    while True:
+        if check_internet(force=True):
+            prepare_network_and_mirrors_for_chroot(target_root)
+            res = subprocess.run(
+                ["arch-chroot", str(target_root), "pacman", "-Syu", "--noconfirm", "--needed",
+                 "--ignore", "linux", "--ignore", "linux-headers", *prof["packages"]],
+                check=False,
+            )
+            if res.returncode == 0:
+                return True
+            print(f"\n  {G_BRIGHT}[!] Nie udalo sie zainstalowac sterownika NVIDIA.{RESET}")
+        else:
+            print(f"\n  {G_BRIGHT}[!] Brak polaczenia z Internetem - sterownik NVIDIA nie moze zostac pobrany.{RESET}")
+        try:
+            ans = input(f"  {G_BRIGHT}-> [Enter] = kontynuuj bez sterownika NVIDIA (nouveau) / 2 = sprobuj ponownie: {RESET}").strip()
+        except (EOFError, KeyboardInterrupt):
+            ans = ""
+        if ans != "2":
+            state["nvidia"] = "none"
+            return False
+
+
+def configure_pacman_kernel_lock(target_root):
+    pacman_conf = target_root / "etc" / "pacman.conf"
+    if not pacman_conf.is_file():
+        return
+    try:
+        content = pacman_conf.read_text(encoding="utf-8")
+        if re.search(r"^\s*IgnorePkg\s*=", content, flags=re.MULTILINE):
+            updated = re.sub(
+                r"^\s*IgnorePkg\s*=.*$",
+                "IgnorePkg   = linux linux-headers",
+                content,
+                count=1,
+                flags=re.MULTILINE,
+            )
+        elif re.search(r"^\s*\x23\s*IgnorePkg\s*=", content, flags=re.MULTILINE):
+            updated = re.sub(
+                r"^\s*\x23\s*IgnorePkg\s*=.*$",
+                "IgnorePkg   = linux linux-headers",
+                content,
+                count=1,
+                flags=re.MULTILINE,
+            )
+        elif "[options]" in content:
+            updated = content.replace(
+                "[options]",
+                "[options]\nIgnorePkg   = linux linux-headers",
+                1,
+            )
+        else:
+            updated = content
+
+        if not re.search(r"^\s*\[multilib\]", updated, flags=re.MULTILINE):
+            updated = re.sub(
+                r"^\s*\x23\s*\[multilib\]\s*\n\s*\x23\s*Include\s*=\s*/etc/pacman\.d/mirrorlist",
+                "[multilib]\nInclude = /etc/pacman.d/mirrorlist",
+                updated,
+                flags=re.MULTILINE,
+            )
+            if not re.search(r"^\s*\[multilib\]", updated, flags=re.MULTILINE):
+                updated = updated.rstrip() + "\n\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n"
+
+        pacman_conf.write_text(updated, encoding="utf-8")
+    except OSError:
+        pass
+
+
+def cleanup_target_mounts(target_root):
+    subprocess.run(["swapoff", "-a"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    subprocess.run(["umount", "-R", str(target_root)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    subprocess.run(["umount", "-R", "-l", str(target_root)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
+def configure_snapper_and_btrfs(target_root, root_part=None):
+    snapshots_dir = target_root / ".snapshots"
+    was_mounted = subprocess.run(
+        ["mountpoint", "-q", str(snapshots_dir)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    ).returncode == 0
+
+    if was_mounted:
+        if not root_part:
+            src_res = subprocess.run(
+                ["findmnt", "-n", "-o", "SOURCE", "--target", str(target_root)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            src = (src_res.stdout or "").strip()
+            if src:
+                root_part = src.split("[", 1)[0]
+        subprocess.run(["umount", str(snapshots_dir)], check=False)
+        try:
+            if snapshots_dir.is_dir():
+                snapshots_dir.rmdir()
+        except OSError:
+            pass
+
+    subprocess.run(
+        ["arch-chroot", str(target_root), "snapper", "--no-dbus", "-c", "root", "create-config", "/"],
+        check=False,
+    )
+
+    if was_mounted and snapshots_dir.exists():
+        # snapper create-config tworzy własne zagnieżdżone subvolume .snapshots — usuwamy je przed zamontowaniem @snapshots
+        subprocess.run(["btrfs", "subvolume", "delete", str(snapshots_dir)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        try:
+            if snapshots_dir.is_dir():
+                snapshots_dir.rmdir()
+        except OSError:
+            pass
+
+    if not snapshots_dir.exists():
+        if was_mounted and root_part:
+            snapshots_dir.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["mount", "-o", f"{BTRFS_MOUNT_OPTS},subvol=@snapshots", root_part, str(snapshots_dir)], check=False)
+        else:
+            subprocess.run(["btrfs", "subvolume", "create", str(snapshots_dir)], check=False)
+    elif was_mounted and root_part:
+        subprocess.run(["mount", "-o", f"{BTRFS_MOUNT_OPTS},subvol=@snapshots", root_part, str(snapshots_dir)], check=False)
+
+    try:
+        if snapshots_dir.exists():
+            os.chmod(snapshots_dir, 0o750)
+    except OSError:
+        pass
+
+    snapper_conf_d = target_root / "etc" / "conf.d" / "snapper"
+    try:
+        snapper_conf_d.parent.mkdir(parents=True, exist_ok=True)
+        snapper_conf_d.write_text('SNAPPER_CONFIGS="root"\n', encoding="utf-8")
+    except OSError:
+        pass
+
+    snapper_root_cfg = target_root / "etc" / "snapper" / "configs" / "root"
+    snapper_template = target_root / "usr" / "share" / "snapper" / "config-templates" / "default"
+    try:
+        snapper_root_cfg.parent.mkdir(parents=True, exist_ok=True)
+        if not snapper_root_cfg.is_file() and snapper_template.is_file():
+            shutil.copy2(snapper_template, snapper_root_cfg)
+        if snapper_root_cfg.is_file():
+            cfg_txt = snapper_root_cfg.read_text(encoding="utf-8")
+            cfg_txt = re.sub(r'^TIMELINE_CREATE=.*$', 'TIMELINE_CREATE="yes"', cfg_txt, flags=re.MULTILINE)
+            cfg_txt = re.sub(r'^TIMELINE_CLEANUP=.*$', 'TIMELINE_CLEANUP="yes"', cfg_txt, flags=re.MULTILINE)
+            cfg_txt = re.sub(r'^NUMBER_CLEANUP=.*$', 'NUMBER_CLEANUP="yes"', cfg_txt, flags=re.MULTILINE)
+            cfg_txt = re.sub(r'^NUMBER_LIMIT=.*$', 'NUMBER_LIMIT="10"', cfg_txt, flags=re.MULTILINE)
+            cfg_txt = re.sub(r'^NUMBER_LIMIT_IMPORTANT=.*$', 'NUMBER_LIMIT_IMPORTANT="5"', cfg_txt, flags=re.MULTILINE)
+            snapper_root_cfg.write_text(cfg_txt, encoding="utf-8")
+    except OSError:
+        pass
+
+    # Menu GRUB z migawkami odswieza grub-btrfsd (obserwuje /.snapshots) - bez hooka pacmana
+    # uruchamiajacego grub-mkconfig przy kazdej transakcji.
+    try:
+        (target_root / "etc" / "snap-pac.ini").write_text(SNAP_PAC_INI_TEXT, encoding="utf-8")
+    except OSError:
+        pass
+
+
+def create_initial_snapshot(target_root):
+    """Snapshot #1 - wywolywany na samym koncu instalacji (po mkinitcpio i grub-install),
+    zeby zawieral finalny kernel, initramfs i konfiguracje. Wczesniej (krok 5) snapshot nie mial
+    jeszcze wlasciwego initramfs i nie dalo sie z niego uruchomic systemu."""
+    run_optional(
+        ["arch-chroot", str(target_root), "snapper", "--no-dbus", "-c", "root", "create",
+         "--description", "OKsavi Linux - swiezy system po instalacji"],
+        "snapshot poczatkowy (snapper #1)",
+    )
+
+
+def write_fstab(target_root):
+    """genfstab -U z usunietym subvolid= dla Btrfs. subvolid przypina wpis do konkretnego subwolumenu,
+    a po rollbacku (podmiana "@") nowy "@" ma inne ID - montowanie po subvol= dziala dalej."""
+    res = run_critical(["genfstab", "-U", str(target_root)], "generowanie pliku /etc/fstab (genfstab -U)",
+                       capture_output=True, text=True)
+    if not res.stdout.strip():
+        raise InstallError("genfstab nie zwrocil zadnych wpisow dla /etc/fstab")
+    lines = []
+    for line in res.stdout.splitlines():
+        fields = line.split()
+        if len(fields) >= 4 and not line.lstrip().startswith("#") and fields[2] == "btrfs":
+            opts = [o for o in fields[3].split(",") if not o.startswith("subvolid=")]
+            fields[3] = ",".join(opts)
+            line = "\t".join(fields)
+        lines.append(line)
+    fstab_path = target_root / "etc" / "fstab"
+    fstab_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(fstab_path, "w", encoding="utf-8") as f:
+        f.write("# /etc/fstab: static file system information (generated by genfstab -U, bez subvolid=)\n")
+        f.write("\n".join(lines).rstrip() + "\n")
+
+
+def copy_oksavi_target_files(target_root, desktop_id):
+    files_to_copy = [
+        ("/usr/share/pixmaps/oksavi-logo.png", "usr/share/pixmaps/oksavi-logo.png", 0o644),
+        ("/usr/share/pixmaps/oksavi-splash.png", "usr/share/pixmaps/oksavi-splash.png", 0o644),
+        ("/usr/share/pixmaps/oksavilinux.png", "usr/share/pixmaps/oksavilinux.png", 0o644),
+        ("/usr/share/pixmaps/oksavilinux.svg", "usr/share/pixmaps/oksavilinux.svg", 0o644),
+        ("/usr/share/pixmaps/oksavi-emblem.png", "usr/share/pixmaps/oksavi-emblem.png", 0o644),
+        ("/usr/share/pixmaps/oksavi-welcome.svg", "usr/share/pixmaps/oksavi-welcome.svg", 0o644),
+        ("/usr/share/backgrounds/oksavi/oksavi-wallpaper.png", "usr/share/backgrounds/oksavi/oksavi-wallpaper.png", 0o644),
+        ("/usr/local/share/oksavi/oksavi-logo.bgra.gz", "usr/local/share/oksavi/oksavi-logo.bgra.gz", 0o644),
+        ("/usr/local/bin/oksavi-bootsplash", "usr/local/bin/oksavi-bootsplash", 0o755),
+        ("/usr/local/bin/oksavi-wifi", "usr/local/bin/oksavi-wifi", 0o755),
+        ("/usr/local/bin/oksavi-browser-installer", "usr/local/bin/oksavi-browser-installer", 0o755),
+        ("/usr/local/bin/oksavi-welcome", "usr/local/bin/oksavi-welcome", 0o755),
+        ("/usr/bin/yay", "usr/bin/yay", 0o755),
+        ("/usr/local/share/oksavi/setup-oksavi.py", "usr/local/share/oksavi/setup-oksavi.py", 0o755),
+        ("/usr/local/share/oksavi/oksavi-ascii.txt", "usr/local/share/oksavi/oksavi-ascii.txt", 0o644),
+        ("/usr/share/applications/oksavi-browser-installer.desktop", "usr/share/applications/oksavi-browser-installer.desktop", 0o644),
+        ("/usr/share/applications/oksavi-welcome.desktop", "usr/share/applications/oksavi-welcome.desktop", 0o644),
+        ("/usr/share/icons/hicolor/scalable/apps/oksavi-browser-installer.svg", "usr/share/icons/hicolor/scalable/apps/oksavi-browser-installer.svg", 0o644),
+        ("/usr/share/icons/hicolor/scalable/apps/oksavi-welcome.svg", "usr/share/icons/hicolor/scalable/apps/oksavi-welcome.svg", 0o644),
+        ("/usr/share/icons/hicolor/scalable/apps/oksavilinux.svg", "usr/share/icons/hicolor/scalable/apps/oksavilinux.svg", 0o644),
+        ("/usr/share/icons/hicolor/scalable/apps/distributor-logo.svg", "usr/share/icons/hicolor/scalable/apps/distributor-logo.svg", 0o644),
+        ("/usr/share/icons/hicolor/256x256/apps/oksavilinux.png", "usr/share/icons/hicolor/256x256/apps/oksavilinux.png", 0o644),
+        ("/usr/share/icons/hicolor/128x128/apps/oksavilinux.png", "usr/share/icons/hicolor/128x128/apps/oksavilinux.png", 0o644),
+        ("/usr/share/icons/hicolor/64x64/apps/oksavilinux.png", "usr/share/icons/hicolor/64x64/apps/oksavilinux.png", 0o644),
+        ("/usr/share/icons/hicolor/48x48/apps/oksavilinux.png", "usr/share/icons/hicolor/48x48/apps/oksavilinux.png", 0o644),
+        ("/usr/share/pixmaps/oksavi-browser-installer.svg", "usr/share/pixmaps/oksavi-browser-installer.svg", 0o644),
+        ("/etc/xdg/autostart/oksavi-welcome-autostart.desktop", "etc/xdg/autostart/oksavi-welcome-autostart.desktop", 0o644),
+        ("/etc/xdg/kcm-about-distrorc", "etc/xdg/kcm-about-distrorc", 0o644),
+        ("/etc/pacman.d/hooks/50-oksavi-branding.hook", "etc/pacman.d/hooks/50-oksavi-branding.hook", 0o644),
+        ("/etc/NetworkManager/conf.d/wifi_backend.conf", "etc/NetworkManager/conf.d/wifi_backend.conf", 0o644),
+        ("/etc/xdg/fastfetch/config.jsonc", "etc/xdg/fastfetch/config.jsonc", 0o644),
+        ("/etc/profile.d/oksavi-fastfetch.sh", "etc/profile.d/oksavi-fastfetch.sh", 0o644),
+        ("/etc/skel/.bashrc", "etc/skel/.bashrc", 0o644),
+        ("/etc/skel/.zshrc", "etc/skel/.zshrc", 0o644),
+        ("/etc/sysctl.d/99-workstation-stability.conf", "etc/sysctl.d/99-workstation-stability.conf", 0o644),
+        ("/etc/sysctl.d/99-oksavi-memory.conf", "etc/sysctl.d/99-oksavi-memory.conf", 0o644),
+        ("/etc/sysctl.d/99-oksavi-performance.conf", "etc/sysctl.d/99-oksavi-performance.conf", 0o644),
+        ("/etc/sysctl.d/99-oksavi.conf", "etc/sysctl.d/99-oksavi.conf", 0o644),
+        ("/etc/modules-load.d/99-gaming-bbr.conf", "etc/modules-load.d/99-gaming-bbr.conf", 0o644),
+        ("/etc/security/limits.d/99-gaming.conf", "etc/security/limits.d/99-gaming.conf", 0o644),
+        ("/etc/systemd/system.conf.d/99-gaming-limits.conf", "etc/systemd/system.conf.d/99-gaming-limits.conf", 0o644),
+        ("/etc/systemd/user.conf.d/99-gaming-limits.conf", "etc/systemd/user.conf.d/99-gaming-limits.conf", 0o644),
+        ("/etc/systemd/journald.conf.d/00-journal-size.conf", "etc/systemd/journald.conf.d/00-journal-size.conf", 0o644),
+        ("/etc/makepkg.conf.d/oksavi.conf", "etc/makepkg.conf.d/oksavi.conf", 0o644),
+        ("/etc/systemd/system/oksavi-flathub.service", "etc/systemd/system/oksavi-flathub.service", 0o644),
+        ("/usr/local/bin/oksavi-power-profile", "usr/local/bin/oksavi-power-profile", 0o755),
+        ("/usr/bin/oksavi-game-launch", "usr/bin/oksavi-game-launch", 0o755),
+        ("/etc/gamemode.ini", "etc/gamemode.ini", 0o644),
+        ("/etc/systemd/zram-generator.conf", "etc/systemd/zram-generator.conf", 0o644),
+        ("/etc/ananicy.d/99-oksavi-gaming.rules", "etc/ananicy.d/99-oksavi-gaming.rules", 0o644),
+        ("/etc/udev/rules.d/60-ioschedulers.rules", "etc/udev/rules.d/60-ioschedulers.rules", 0o644),
+        ("/etc/systemd/system/user@.service.d/delegate.conf", "etc/systemd/system/user@.service.d/delegate.conf", 0o644),
+    ]
+    for src_str, rel_dst, mode in files_to_copy:
+        src = Path(src_str)
+        dst = target_root / rel_dst
+        if src.is_file():
+            try:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+                os.chmod(dst, mode)
+            except OSError:
+                pass
+
+    # Integracja z KDE Plasma tylko przy wyborze KDE. rsync kopiuje te pliki z nosnika live,
+    # wiec przy innych pulpitach sa usuwane z systemu docelowego.
+    for src_str, rel_dst, mode in KDE_ONLY_FILES:
+        dst = target_root / rel_dst
+        try:
+            if desktop_id == "kde":
+                src = Path(src_str)
+                if src.is_file():
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dst)
+                    os.chmod(dst, mode)
+            elif dst.exists() or dst.is_symlink():
+                dst.unlink()
+        except OSError:
+            pass
+
+    systemd_dir = target_root / "etc" / "systemd" / "system"
+    wants_dir = systemd_dir / "multi-user.target.wants"
+    try:
+        systemd_dir.mkdir(parents=True, exist_ok=True)
+        wants_dir.mkdir(parents=True, exist_ok=True)
+        service_file = systemd_dir / "oksavi-bootsplash.service"
+        service_file.write_text(
+            "[Unit]\n"
+            "Description=OKsavi Linux Graphical Boot Splash\n"
+            "After=systemd-vconsole-setup.service\n"
+            "Before=getty@tty1.service display-manager.service sddm.service gdm.service lightdm.service\n\n"
+            "[Service]\n"
+            "Type=oneshot\n"
+            "ExecStart=/usr/local/bin/oksavi-bootsplash\n"
+            "StandardOutput=tty\n"
+            "TTYPath=/dev/tty1\n\n"
+            "[Install]\n"
+            "WantedBy=multi-user.target\n",
+            encoding="utf-8",
+        )
+        symlink_path = wants_dir / "oksavi-bootsplash.service"
+        if not symlink_path.exists() and not symlink_path.is_symlink():
+            os.symlink("/etc/systemd/system/oksavi-bootsplash.service", symlink_path)
+
+        rfkill_service = systemd_dir / "oksavi-rfkill-unblock.service"
+        rfkill_service.write_text(
+            "[Unit]\n"
+            "Description=OKsavi Linux Radio Unblock (Wi-Fi & Bluetooth)\n"
+            "DefaultDependencies=no\n"
+            "After=systemd-udevd.service\n"
+            "Before=network-pre.target iwd.service NetworkManager.service wpa_supplicant.service\n"
+            "Wants=network-pre.target\n\n"
+            "[Service]\n"
+            "Type=oneshot\n"
+            "ExecStart=/usr/bin/rfkill unblock all\n"
+            "RemainAfterExit=yes\n\n"
+            "[Install]\n"
+            "WantedBy=multi-user.target\n",
+            encoding="utf-8",
+        )
+        rfkill_link = wants_dir / "oksavi-rfkill-unblock.service"
+        if not rfkill_link.exists() and not rfkill_link.is_symlink():
+            os.symlink("/etc/systemd/system/oksavi-rfkill-unblock.service", rfkill_link)
+    except OSError:
+        pass
+
+    live_iwd_dir = Path("/var/lib/iwd")
+    target_iwd_dir = target_root / "var" / "lib" / "iwd"
+    if live_iwd_dir.is_dir():
+        try:
+            target_iwd_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(target_iwd_dir, 0o700)
+            for net_profile in live_iwd_dir.iterdir():
+                if net_profile.is_file() and net_profile.suffix in (".psk", ".open", ".8021x"):
+                    dst_profile = target_iwd_dir / net_profile.name
+                    shutil.copy2(net_profile, dst_profile)
+                    os.chmod(dst_profile, 0o600)
+        except OSError:
+            pass
+
+    live_nm_dir = Path("/etc/NetworkManager/system-connections")
+    target_nm_dir = target_root / "etc" / "NetworkManager" / "system-connections"
+    if live_nm_dir.is_dir():
+        try:
+            target_nm_dir.mkdir(parents=True, exist_ok=True)
+            for nm_profile in live_nm_dir.iterdir():
+                if nm_profile.is_file():
+                    dst_nm = target_nm_dir / nm_profile.name
+                    shutil.copy2(nm_profile, dst_nm)
+                    os.chmod(dst_nm, 0o600)
+        except OSError:
+            pass
+
+
+SDDM_THEME_NAME = "oksavi"
+RESOLV_STUB = "/run/systemd/resolve/stub-resolv.conf"
+
+
+def confirm_disk_wipe(state, disk_path):
+    """Ostatnie potwierdzenie przed wymazaniem dysku - wymaga wpisania nazwy tego dysku."""
+    name = Path(disk_path).name
+    print_header("OSTATNIE POTWIERDZENIE - wymazanie calego dysku")
+    print(f"  {G_BG} UWAGA {RESET} {WHITE}Wszystkie dane na ponizszym dysku zostana BEZPOWROTNIE usuniete!{RESET}\n")
+    print(f"   - Dysk:        {WHITE}{disk_path}{RESET}")
+    print(f"   - Model:       {WHITE}{state.get('disk_model') or 'nieznany'}{RESET}")
+    print(f"   - Pojemnosc:   {WHITE}{state.get('disk_size') or 'nieznana'}{RESET}\n")
+    print(f"  {G_BRIGHT}Obecna zawartosc dysku:{RESET}")
+    res = subprocess.run(
+        ["lsblk", "-o", "NAME,SIZE,FSTYPE,LABEL,MOUNTPOINTS", disk_path],
+        capture_output=True, text=True, check=False,
+    )
+    for line in (res.stdout or "").splitlines():
+        print(f"    {line}")
+    print()
+    try:
+        ans = input(f"  {G_BRIGHT}-> Aby wymazac dysk i zainstalowac system, wpisz nazwe tego dysku: {WHITE}{name}{G_BRIGHT} (sam Enter = anuluj): {RESET}").strip()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return ans in (name, disk_path)
+
+
+def enable_firewall(target_root):
+    """ufw: przychodzace polaczenia blokowane (domyslna polityka pakietu), wychodzace dozwolone.
+    "ufw enable" nie dziala w chroot, wiec wystarcza ENABLED=yes i wlaczona usluga."""
+    conf = target_root / "etc" / "ufw" / "ufw.conf"
+    text, found = re.subn(r"^ENABLED=.*$", "ENABLED=yes", conf.read_text(encoding="utf-8"), flags=re.MULTILINE)
+    if not found:
+        raise InstallError("wlaczanie zapory: brak wpisu ENABLED w /etc/ufw/ufw.conf")
+    conf.write_text(text, encoding="utf-8")
+    run_critical(["arch-chroot", str(target_root), "systemctl", "enable", "ufw.service"], "wlaczenie zapory (ufw)",
+                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def configure_oksavi_repo(target_root):
+    """Repozytorium pacmana z narzedziami Oksavi (GitHub Releases). Tylko gdy obraz ma klucz publiczny
+    i prawdziwy adres - inaczej "pacman -Syu" konczylby sie bledem na kazdym komputerze."""
+    setup = Path("/usr/local/share/oksavi/setup-oksavi.py").read_text(encoding="utf-8")
+    url = re.search(r'^REPO_URL = "([^"]+)"', setup, flags=re.MULTILINE).group(1)
+    if "UZUPELNIJ" in url or not (target_root / "usr/share/pacman/keyrings/oksavi.gpg").is_file():
+        return
+    run_critical(["arch-chroot", str(target_root), "pacman-key", "--populate", "oksavi"], "dodanie klucza repozytorium Oksavi",
+                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    conf = target_root / "etc" / "pacman.conf"
+    text = conf.read_text(encoding="utf-8")
+    if "[oksavi]" not in text:
+        conf.write_text(text.rstrip() + "\n\n[oksavi]\nSigLevel = Required DatabaseRequired\n"
+                        f"Server = {url}/releases/download/repo\n", encoding="utf-8")
+
+
+def restore_default_faillock(target_root):
+    """Przywraca domyslne zachowanie faillock (usuwa deny = 0 / unlock_time = 0)."""
+    faillock_conf = target_root / "etc" / "security" / "faillock.conf"
+    if not faillock_conf.is_file():
+        return
+    text = faillock_conf.read_text(encoding="utf-8")
+    cleaned = re.sub(r"^\s*(deny|unlock_time)\s*=\s*0\s*$\n?", "", text, flags=re.MULTILINE)
+    if cleaned != text:
+        faillock_conf.write_text(cleaned, encoding="utf-8")
+
+
+def restore_resolv_conf_symlink(target_root):
+    resolv = target_root / "etc" / "resolv.conf"
+    if resolv.exists() or resolv.is_symlink():
+        resolv.unlink()
+    os.symlink(RESOLV_STUB, resolv)
+
+
+def run_installation_steps(state, cfg, creds, disk_path, target_root):
+    filesystem = cfg.get("filesystem", "btrfs")
+    use_btrfs = filesystem == "btrfs"
+    hostname = cfg.get("hostname", "oksavi")
+    timezone = cfg.get("timezone", "Europe/Warsaw")
+    kb_layout = cfg.get("kb_layout", "pl")
+    sys_locale = cfg.get("sys_locale", "pl_PL.UTF-8")
+    username = cfg.get("user", {}).get("username", "oksavi")
+    users = creds.get("users") or []
+    user_pw = (users[0].get("password") if users else "") or state["password"]
+    if not user_pw:
+        raise InstallError("brak hasla uzytkownika - utworz konto w menu instalatora")
+
+    uefi = is_uefi_system()
+    efi_part, root_part = partition_paths_for_disk(disk_path, uefi)
+
+    prepare_pacman_locks()
+
+    print(f"  {G_BRIGHT}==> [Krok 1 z 6] Przygotowywanie dysku twardego ({disk_path})...{RESET}", flush=True)
+    subprocess.run(["swapoff", "-a"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    subprocess.run(["umount", "-R", "/mnt"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    subprocess.run(["umount", "-R", "-l", "/mnt"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    run_critical(["wipefs", "-a", "-f", disk_path], f"czyszczenie sygnatur dysku {disk_path}")
+
+    if uefi:
+        sfdisk_script = "label: gpt\nsize=512M, type=U\ntype=L\n"
+    else:
+        sfdisk_script = "label: dos\nstart=2048, type=83, bootable\n"
+    run_critical(
+        ["sfdisk", "--wipe", "always", "--wipe-partitions", "always", disk_path],
+        f"podzial dysku {disk_path} na partycje",
+        input=sfdisk_script, text=True,
+    )
+    subprocess.run(["partprobe", disk_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    subprocess.run(["udevadm", "settle"], check=False)
+    time.sleep(1.5)
+
+    print(f"\n  {G_BRIGHT}==> [Krok 2 z 6] Formatowanie partycji ({filesystem.upper()}) i montowanie...{RESET}", flush=True)
+    if uefi and efi_part:
+        subprocess.run(["wipefs", "-a", "-f", efi_part], check=False)
+        run_critical(["mkfs.fat", "-F", "32", efi_part], f"formatowanie partycji startowej {efi_part}")
+
+    subprocess.run(["wipefs", "-a", "-f", root_part], check=False)
+    target_root.mkdir(parents=True, exist_ok=True)
+
+    if use_btrfs:
+        run_critical(["mkfs.btrfs", "-f", "-L", "OKSAVI_ROOT", root_part], f"tworzenie systemu plikow Btrfs na {root_part}")
+        run_critical(["mount", root_part, str(target_root)], "montowanie partycji glownej")
+        for subvol, _ in BTRFS_SUBVOLUMES:
+            run_critical(["btrfs", "subvolume", "create", str(target_root / subvol)], f"tworzenie podwoluminu {subvol}")
+        subprocess.run(["umount", str(target_root)], check=False)
+        # Kolejnosc z BTRFS_SUBVOLUMES: najpierw "@", potem punkty montowania wewnatrz niego.
+        # @var_log i @pkg musza byc zamontowane PRZED kopiowaniem systemu, inaczej pliki trafia do "@".
+        for subvol, mountpoint in BTRFS_SUBVOLUMES:
+            mnt_dir = target_root / mountpoint if mountpoint else target_root
+            mnt_dir.mkdir(parents=True, exist_ok=True)
+            run_critical(["mount", "-o", f"{BTRFS_MOUNT_OPTS},subvol={subvol}", root_part, str(mnt_dir)],
+                         f"montowanie podwoluminu {subvol} w /{mountpoint}")
+    else:
+        run_critical(["mkfs.ext4", "-F", "-L", "OKSAVI_ROOT", root_part], f"tworzenie systemu plikow Ext4 na {root_part}")
+        run_critical(["mount", root_part, str(target_root)], "montowanie partycji glownej")
+
+    if uefi and efi_part:
+        # ESP w /efi - /boot (kernel, initramfs, grub.cfg) zostaje na partycji systemowej.
+        efi_dir = target_root / EFI_MOUNTPOINT
+        efi_dir.mkdir(parents=True, exist_ok=True)
+        run_critical(["mount", "-o", EFI_MOUNT_OPTS, efi_part, str(efi_dir)], f"montowanie partycji EFI /{EFI_MOUNTPOINT}")
+
+    desk_prof = DESKTOP_PROFILES.get(state.get("desktop", "kde"), DESKTOP_PROFILES["kde"])
+    print(f"\n  {G_BRIGHT}==> [Krok 3 z 6] Instalacja systemu i pulpitu ({desk_prof['name']})...{RESET}\n", flush=True)
+
+    if not install_base_system_from_iso(target_root):
+        raise InstallError("kopiowanie plikow systemowych z nosnika na dysk (rsync)")
+
+    install_optional_desktop_packages(target_root, state)
+    if state.get("desktop", "kde") == "okay-de":
+        install_okay_de_environment(target_root)
+    nvidia_installed = install_nvidia_drivers(target_root, state)
+
+    print(f"\n  {G_BRIGHT}==> [Krok 4 z 6] Ustawianie jezyka, strefy czasowej i ochrony pamieci...{RESET}", flush=True)
+    configure_pacman_kernel_lock(target_root)
+
+    write_fstab(target_root)
+
+    zram_conf = target_root / "etc" / "systemd" / "zram-generator.conf"
+    zram_conf.parent.mkdir(parents=True, exist_ok=True)
+    zram_conf.write_text(ZRAM_CONF_TEXT, encoding="utf-8")
+
+    (target_root / "etc" / "hostname").write_text(f"{hostname}\n", encoding="utf-8")
+    # vconsole.conf (XKBLAYOUT czyta systemd-localed, a z niego Plasma Wayland) i xorg.conf.d (SDDM na X11) -
+    # te same dwa pliki zapisuje "localectl set-x11-keymap".
+    (target_root / "etc" / "vconsole.conf").write_text(
+        f"KEYMAP={console_keymap(kb_layout)}\nXKBLAYOUT={kb_layout}\nFONT=lat2-16\n", encoding="utf-8")
+    xorg_dir = target_root / "etc" / "X11" / "xorg.conf.d"
+    xorg_dir.mkdir(parents=True, exist_ok=True)
+    (xorg_dir / "00-keyboard.conf").write_text(XORG_KEYBOARD_TEXT.format(layout=kb_layout), encoding="utf-8")
+    (target_root / "etc" / "locale.conf").write_text(f"LANG={sys_locale}\n", encoding="utf-8")
+
+    locale_gen = target_root / "etc" / "locale.gen"
+    if locale_gen.is_file():
+        lg_text = locale_gen.read_text(encoding="utf-8")
+        for loc in ("en_US.UTF-8 UTF-8", f"{sys_locale} UTF-8"):
+            lg_text = lg_text.replace(f"\x23{loc}", loc)
+            if loc not in lg_text:
+                lg_text += f"\n{loc}\n"
+        locale_gen.write_text(lg_text, encoding="utf-8")
+
+    run_optional(["arch-chroot", str(target_root), "systemd-sysusers"], "systemd-sysusers")
+    run_optional(["arch-chroot", str(target_root), "ldconfig"], "ldconfig")
+    run_optional(["arch-chroot", str(target_root), "gtk-update-icon-cache", "-q", "-t", "-f", "/usr/share/icons/hicolor"], "odswiezenie pamieci ikon")
+    run_optional(["arch-chroot", str(target_root), "update-desktop-database", "-q", "/usr/share/applications"], "odswiezenie bazy aplikacji")
+    run_critical(["arch-chroot", str(target_root), "ln", "-sf", f"/usr/share/zoneinfo/{timezone}", "/etc/localtime"], "ustawienie strefy czasowej")
+    run_optional(["arch-chroot", str(target_root), "hwclock", "--systohc"], "synchronizacja zegara sprzetowego")
+    run_optional(["arch-chroot", str(target_root), "locale-gen"], "generowanie ustawien jezykowych (locale-gen)")
+
+    print(f"\n  {G_BRIGHT}==> [Krok 5 z 6] Tworzenie Twojego konta '{username}' i ekranu logowania...{RESET}", flush=True)
+    desktop_id = state.get("desktop", "kde")
+    copy_oksavi_target_files(target_root, desktop_id)
+    run_critical(["arch-chroot", str(target_root), "useradd", "-m", "-G", "wheel", "-s", "/bin/bash", username],
+                 f"tworzenie konta uzytkownika '{username}' (useradd)")
+    for extra_grp in ("audio", "video", "input", "storage", "gamemode", "rfkill", "lp", "optical", "users"):
+        subprocess.run(["arch-chroot", str(target_root), "groupadd", "-f", extra_grp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        subprocess.run(["arch-chroot", str(target_root), "usermod", "-aG", extra_grp, username], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+    user_home = target_root / "home" / username
+    user_home.mkdir(parents=True, exist_ok=True)
+    for rc_name in (".bashrc", ".zshrc"):
+        skel_rc = target_root / "etc" / "skel" / rc_name
+        if skel_rc.is_file():
+            shutil.copy2(skel_rc, user_home / rc_name)
+    skel_desktop = target_root / "etc" / "skel" / "Desktop"
+    user_desktop = user_home / "Desktop"
+    if skel_desktop.is_dir() and not user_desktop.is_dir():
+        shutil.copytree(skel_desktop, user_desktop, dirs_exist_ok=True)
+    run_critical(["arch-chroot", str(target_root), "chown", "-R", f"{username}:{username}", f"/home/{username}"],
+                 "ustawienie wlasciciela katalogu domowego")
+
+    run_critical(["arch-chroot", str(target_root), "chpasswd"], f"ustawienie hasla dla konta '{username}' (chpasswd)",
+                 input=f"{username}:{user_pw}\n", text=True)
+    # Konto root jest blokowane - administracja przez sudo z haslem uzytkownika (grupa wheel).
+    run_critical(["arch-chroot", str(target_root), "passwd", "-l", "root"], "blokada konta root (passwd -l root)",
+                 stdout=subprocess.DEVNULL)
+    run_optional(["arch-chroot", str(target_root), "usermod", "-U", username], f"odblokowanie konta {username}")
+    run_optional(["arch-chroot", str(target_root), "faillock", "--user", username, "--reset"], "reset licznika faillock")
+    restore_default_faillock(target_root)
+    harden_privileges(target_root)
+
+    if use_btrfs:
+        configure_snapper_and_btrfs(target_root, root_part=root_part)
+
+    final_desk = DESKTOP_PROFILES.get(desktop_id, DESKTOP_PROFILES["kde"])
+    dm_service = final_desk.get("display_manager", "")
+
+    for old_dm in ("sddm.service", "gdm.service", "lightdm.service"):
+        if not dm_service or old_dm != dm_service:
+            subprocess.run(["arch-chroot", str(target_root), "systemctl", "disable", old_dm], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+    if dm_service == "sddm.service":
+        # Domyslna sesja i motyw OKsavi w SDDM (bez autologinu - wymagane haslo uzytkownika)
+        session_id = final_desk.get("session", "plasma")
+        sddm_conf_dir = target_root / "etc" / "sddm.conf.d"
+        sddm_conf_dir.mkdir(parents=True, exist_ok=True)
+        sddm_conf_content = "[General]\nNumlock=on\n"
+        if (target_root / "usr" / "share" / "sddm" / "themes" / SDDM_THEME_NAME / "Main.qml").is_file():
+            sddm_conf_content += f"\n[Theme]\nCurrent={SDDM_THEME_NAME}\n"
+        (sddm_conf_dir / "oksavi.conf").write_text(sddm_conf_content, encoding="utf-8")
+        theme_dir = target_root / "usr" / "share" / "sddm" / "themes" / SDDM_THEME_NAME
+        if theme_dir.is_dir():
+            (theme_dir / "theme.conf.user").write_text(f"[General]\nlocale={sys_locale.split('.')[0]}\n", encoding="utf-8")
+        sddm_state_dir = target_root / "var" / "lib" / "sddm"
+        sddm_state_dir.mkdir(parents=True, exist_ok=True)
+        (sddm_state_dir / "state.conf").write_text(
+            f"[Last]\nSession=/usr/share/wayland-sessions/{session_id}.desktop\nUser={username}\n",
+            encoding="utf-8",
+        )
+
+    services = [
+        "oksavi-rfkill-unblock.service",
+        "oksavi-flathub.service",
+        "NetworkManager.service",
+        "iwd.service",
+        "systemd-resolved.service",
+        "systemd-timesyncd.service",
+        "systemd-oomd.service",
+        "bluetooth.service",
+        "ananicy-cpp.service",
+        "power-profiles-daemon.service",
+    ]
+    enable_firewall(target_root)
+    if detect_virtualbox():
+        services.append("vboxservice.service")
+    if use_btrfs:
+        services.extend(["snapper-timeline.timer", "snapper-cleanup.timer", "grub-btrfsd.service"])
+    for svc in services:
+        run_optional(["arch-chroot", str(target_root), "systemctl", "enable", "-f", svc], f"wlaczenie uslugi {svc}")
+    if dm_service:
+        run_critical(["arch-chroot", str(target_root), "systemctl", "enable", "-f", dm_service],
+                     f"wlaczenie ekranu logowania ({dm_service})")
+
+    # Uslugi startujace dopiero na zadanie (socket / D-Bus). SSH jest calkowicie wylaczony -
+    # uzytkownik moze go wlaczyc swiadomie: sudo systemctl enable --now sshd
+    on_demand_disabled_services = (
+        "ModemManager.service",
+        "sshd.service",
+        "sshd.socket",
+        "cups.service",
+        "saned.service",
+        "avahi-daemon.service",
+        "pcscd.service",
+        "systemd-networkd.service",
+        "systemd-networkd.socket",
+    )
+    for dsvc in on_demand_disabled_services:
+        subprocess.run(["arch-chroot", str(target_root), "systemctl", "disable", dsvc], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+    on_demand_socket_units = ("pcscd.socket", "avahi-daemon.socket", "cups.socket", "saned.socket")
+    for s_unit in on_demand_socket_units:
+        if (target_root / "usr" / "lib" / "systemd" / "system" / s_unit).is_file():
+            run_optional(["arch-chroot", str(target_root), "systemctl", "enable", s_unit], f"wlaczenie gniazda {s_unit}")
+
+    jittery_services = [
+        "lvm2-monitor.service",
+        "systemd-networkd-wait-online.service",
+        "systemd-pstore.service",
+        "geoclue.service",
+    ]
+    if use_btrfs:
+        jittery_services.append("fstrim.timer")
+    for jsvc in jittery_services:
+        subprocess.run(["arch-chroot", str(target_root), "systemctl", "mask", jsvc], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+    if check_internet(force=True):
+        prepare_network_and_mirrors_for_chroot(target_root)
+        run_optional(
+            ["arch-chroot", str(target_root), "flatpak", "remote-add", "--if-not-exists", "flathub",
+             "https://dl.flathub.org/repo/flathub.flatpakrepo"],
+            "dodanie repozytorium Flathub",
+        )
+
+    print(f"\n  {G_BRIGHT}==> [Krok 6 z 6] Instalacja menu startowego (GRUB) i finalizacja...{RESET}", flush=True)
+    setup_script = Path("/usr/local/share/oksavi/setup-oksavi.py")
+    if setup_script.is_file():
+        run_optional([sys.executable, str(setup_script), "--root", str(target_root)], "branding OKsavi (setup-oksavi.py)")
+    configure_oksavi_repo(target_root)
+
+    (target_root / "etc" / "mkinitcpio.conf").write_text(
+        build_mkinitcpio_conf(btrfs=use_btrfs, nvidia=nvidia_installed), encoding="utf-8")
+
+    run_critical(["arch-chroot", str(target_root), "mkinitcpio", "-P"], "generowanie obrazu startowego initramfs (mkinitcpio -P)")
+
+    if uefi:
+        grub_main = subprocess.run(
+            ["arch-chroot", str(target_root), "grub-install", "--target=x86_64-efi", f"--efi-directory=/{EFI_MOUNTPOINT}",
+             "--bootloader-id=OKsavi", "--recheck"],
+            check=False,
+        )
+        grub_rem = subprocess.run(
+            ["arch-chroot", str(target_root), "grub-install", "--target=x86_64-efi", f"--efi-directory=/{EFI_MOUNTPOINT}",
+             "--removable", "--recheck"],
+            check=False,
+        )
+        if grub_main.returncode != 0 and grub_rem.returncode != 0:
+            raise InstallError("instalacja programu rozruchowego GRUB (UEFI)")
+        if grub_main.returncode != 0:
+            print(f"  {G_DARK}[ostrzezenie] Wpis OKsavi w NVRAM UEFI nie zostal utworzony - uzyto sciezki awaryjnej (removable).{RESET}")
+    else:
+        run_critical(["arch-chroot", str(target_root), "grub-install", "--target=i386-pc", "--recheck", disk_path],
+                     f"instalacja programu rozruchowego GRUB na {disk_path}")
+
+    default_grub_file = target_root / "etc" / "default" / "grub"
+    if default_grub_file.is_file():
+        grub_txt = default_grub_file.read_text(encoding="utf-8")
+        if re.search(r"^\s*\x23?\s*GRUB_DISABLE_OS_PROBER\s*=", grub_txt, flags=re.MULTILINE):
+            grub_txt = re.sub(r"^\s*\x23?\s*GRUB_DISABLE_OS_PROBER\s*=.*$", "GRUB_DISABLE_OS_PROBER=false", grub_txt, flags=re.MULTILINE)
+        else:
+            grub_txt = grub_txt.rstrip() + "\nGRUB_DISABLE_OS_PROBER=false\n"
+        default_grub_file.write_text(grub_txt, encoding="utf-8")
+
+    # /etc/resolv.conf jako symlink do systemd-resolved (zamiast statycznych DNS z instalacji) -
+    # przed snapshotem, zeby snapshot #1 mial juz finalna konfiguracje.
+    restore_resolv_conf_symlink(target_root)
+
+    # Snapshot #1 po mkinitcpio i grub-install (zawiera finalny kernel + initramfs w /boot),
+    # a PRZED grub-mkconfig, zeby grub-btrfs od razu dodal go do menu startowego.
+    if use_btrfs:
+        create_initial_snapshot(target_root)
+
+    run_critical(["arch-chroot", str(target_root), "grub-mkconfig", "-o", "/boot/grub/grub.cfg"],
+                 "generowanie konfiguracji menu startowego GRUB")
+
+    subprocess.run(["sync"], check=False)
+    subprocess.run(["umount", "-R", str(target_root)], check=False)
+    return final_desk
+
+
+def execute_oksavi_installation(state):
+    generate_install_configs(state)
+    try:
+        cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        creds = json.loads(CREDS_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(f"  {G_BRIGHT}[!] Nie mozna odczytac konfiguracji instalacji: {exc}{RESET}")
+        input(f"  {G_BRIGHT}-> Nacisnij [Enter], aby wrocic do menu glownego...{RESET}")
+        return False
+
+    disk_path = cfg.get("disk")
+    if not disk_path or not Path(disk_path).exists():
+        print(f"  {G_BRIGHT}[!] Nie wybrano prawidlowego dysku twardego: {disk_path}{RESET}", flush=True)
+        input(f"  {G_BRIGHT}-> Nacisnij [Enter], aby wrocic do menu glownego...{RESET}")
+        return False
+    if disk_path in get_live_media_disks():
+        print(f"  {G_BRIGHT}[!] Dysk {disk_path} to nosnik instalacyjny OKsavi Linux - nie mozna go wymazac.{RESET}")
+        input(f"  {G_BRIGHT}-> Nacisnij [Enter], aby wrocic do menu glownego...{RESET}")
+        return False
+    if not confirm_disk_wipe(state, disk_path):
+        print(f"\n  {G_BRIGHT}Anulowano. Dysk {disk_path} nie zostal zmieniony.{RESET}")
+        input(f"  {G_BRIGHT}-> Nacisnij [Enter], aby wrocic do menu glownego...{RESET}")
+        return False
+
+    print_header("Trwa instalacja systemu OKsavi Linux")
+    print(f"  {G_BRIGHT}Mozesz teraz usiasc wygodnie - instalator wykona wszystko automatycznie.{RESET}\n")
+    print(f"  {G_DARK}------------------------------------------------------------------------------{RESET}\n")
+
+    target_root = Path("/mnt")
+    try:
+        final_desk = run_installation_steps(state, cfg, creds, disk_path, target_root)
+    except InstallError as exc:
+        cleanup_target_mounts(target_root)
+        print(f"\n  {G_BG} BLAD {RESET} {G_BRIGHT}Instalacja zostala przerwana na kroku:{RESET}")
+        print(f"      {WHITE}{exc}{RESET}\n")
+        print(f"  Dysk {disk_path} moze zawierac niekompletny system. Popraw przyczyne bledu")
+        print(f"  (np. polaczenie z siecia, inny dysk) i uruchom instalacje ponownie.\n")
+        input(f"  {G_BRIGHT}-> Nacisnij [Enter], aby wrocic do menu glownego...{RESET}")
+        return False
+    except OSError as exc:
+        cleanup_target_mounts(target_root)
+        print(f"\n  {G_BG} BLAD {RESET} {G_BRIGHT}Nieoczekiwany blad systemu plikow: {WHITE}{exc}{RESET}\n")
+        input(f"  {G_BRIGHT}-> Nacisnij [Enter], aby wrocic do menu glownego...{RESET}")
+        return False
+
+    username = cfg.get("user", {}).get("username", "oksavi")
+    print(f"\n  {G_BG} GOTOWE! {RESET} {G_BRIGHT}Gratulacje! System OKsavi Linux zostal zainstalowany!{RESET}\n")
+    print(f"  Po ponownym uruchomieniu komputera zobaczysz ekran logowania do pulpitu")
+    print(f"  {WHITE}{final_desk['name']}{RESET}. Zaloguj sie tam na swoje konto: {WHITE}{username}{RESET}.")
+    print(f"  {G_DARK}Konto root jest zablokowane - do zadan administracyjnych uzyj: sudo <polecenie>{RESET}\n")
+    print(f"    {G_BRIGHT}1){RESET} {WHITE}Uruchom komputer ponownie teraz{RESET} {G_BG} ZALECANE {RESET}")
+    print(f"    {G_BRIGHT}0){RESET} {WHITE}Wroc do wiersza polecen plyty instalacyjnej{RESET}\n")
+    try:
+        ans = input(f"  {G_BRIGHT}-> Nacisnij [Enter], aby uruchomic komputer ponownie (lub 0 = Konsola): {RESET}").strip()
+    except (EOFError, KeyboardInterrupt):
+        ans = "0"
+    if ans in ("", "1"):
+        subprocess.run(["reboot"], check=False)
+    return True
+
+
+def menu_summary(state):
+    while True:
+        print_header("Podsumowanie przed rozpoczeciem instalacji")
+        if not state["disk"]:
+            if not select_disk_tui(state):
+                return False
+
+        generate_install_configs(state)
+        net_ok = check_internet()
+        desk_prof = DESKTOP_PROFILES.get(state.get("desktop", "kde"), DESKTOP_PROFILES["kde"])
+
+        if net_ok:
+            net_str = f"{G_BRIGHT}Polaczono z Internetem (OK){RESET}"
+        elif not desk_prof["requires_internet"]:
+            net_str = f"{G_BRIGHT}Tryb Offline (OK - pulpit {desk_prof['name']} nie wymaga sieci!){RESET}"
+        else:
+            net_str = f"{WHITE}Brak polaczenia! (Pulpit {desk_prof['name']} wymaga Internetu - wybierz 4, aby polaczyc sie z siecia){RESET}"
+
+        fs_desc = "Btrfs (z automatycznymi kopiami zapasowymi Snapper)" if state["filesystem"] == "btrfs" else "Ext4 (klasyczny system plikow)"
+        lang_desc = "Polski" if state["sys_locale"].startswith("pl") else "Angielski"
+
+        print(f"  Sprawdz swoje ustawienia przed rozpoczeciem instalacji:\n")
+        print(f"  {G_DARK}------------------------------------------------------------------------------{RESET}")
+        print(f"   - Wybrany dysk:       {WHITE}{state['disk']} (Pojemnosc: {state['disk_size']}) - {state['disk_model']}{RESET}")
+        print(f"   - System plikow:      {WHITE}{fs_desc}{RESET}")
+        print(f"   - Wybrany pulpit:     {WHITE}{desk_prof['name']} ({desk_prof['badge']}){RESET}")
+        print(f"   - Twoje konto:        {WHITE}{state['username']}{RESET}")
+        print(f"   - Jezyk systemu:      {WHITE}{lang_desc}{RESET}")
+        print(f"   - Klawiatura:         {WHITE}{KEYBOARDS[state['kb_layout']][0]}{RESET}")
+        nv_prof = NVIDIA_PROFILES.get(state.get("nvidia", "none"), NVIDIA_PROFILES["none"])
+        print(f"   - Sterownik NVIDIA:   {WHITE}{nv_prof['name']}{RESET}")
+        print(f"   - Polaczenie sieci:   {net_str}")
+        print(f"  {G_DARK}------------------------------------------------------------------------------{RESET}\n")
+
+        if detect_nvidia_gpu() and state.get("nvidia", "none") == "none":
+            print(f"  {G_BRIGHT}Wskazowka:{RESET} Wykryto karte NVIDIA - sterownik mozesz wybrac opcja 5.\n")
+
+        if desk_prof["requires_internet"] and not net_ok:
+            print(f"  {G_BRIGHT}[!] Uwaga:{RESET} Wybrales pulpit {WHITE}{desk_prof['name']}{RESET}, ktory musi zostac pobrany z Internetu,")
+            print(f"      a obecnie nie masz polaczenia z siecia. Polacz sie przez opcje 4 albo zmien")
+            print(f"      pulpit (opcja 2) na system bez pulpitu (CLI).\n")
+
+        print(f"    {G_BRIGHT}1){RESET} {WHITE}Zainstaluj system OKsavi Linux teraz!{RESET} {G_BG} ROZPOCZNIJ INSTALACJE {RESET}")
+        print(f"    {G_BRIGHT}2){RESET} {WHITE}Zmien wyglad pulpitu (aktualnie: {desk_prof['name']}){RESET}")
+        print(f"    {G_BRIGHT}3){RESET} {WHITE}Zmien dysk docelowy ({state['disk']}){RESET}")
+        print(f"    {G_BRIGHT}4){RESET} {WHITE}Otworz ustawienia sieci Wi-Fi (oksavi-wifi){RESET}")
+        print(f"    {G_BRIGHT}5){RESET} {WHITE}Sterowniki karty graficznej NVIDIA{RESET}")
+        print(f"    {G_BRIGHT}6){RESET} {WHITE}Uklad klawiatury{RESET}")
+        print(f"    {G_BRIGHT}0){RESET} {WHITE}Wroc do menu glownego{RESET}\n")
+
+        try:
+            choice = input(f"  {G_BRIGHT}-> Nacisnij [Enter], aby rozpoczac instalacje (lub wybierz 2 / 3 / 4 / 5 / 6 / 0): {RESET}").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return False
+
+        if choice in ("0", "b"):
+            return False
+        if choice == "2":
+            menu_desktop(state)
+            continue
+        if choice == "3":
+            select_disk_tui(state)
+            continue
+        if choice == "4":
+            run_wifi_tool()
+            continue
+        if choice == "5":
+            menu_nvidia(state)
+            continue
+        if choice == "6":
+            menu_keyboard(state)
+            if not state["password"] and not menu_user_account(state):
+                return False
+            continue
+        if choice in ("", "1"):
+            if desk_prof["requires_internet"] and not check_internet(force=True):
+                print(f"\n  {G_BRIGHT}[!] Wybrany pulpit {desk_prof['name']} wymaga Internetu, a siec nie dziala.{RESET}")
+                print(f"  {G_DARK}Polacz sie z siecia (opcja 4) albo zmien pulpit (opcja 2).{RESET}")
+                time.sleep(3)
+                continue
+            if execute_oksavi_installation(state):
+                sys.exit(0)
+            return False
+
+
+def main():
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        print("Blad: instalator oksavi-install musi byc uruchomiony jako root (uzyj: sudo oksavi-install).", file=sys.stderr)
+        sys.exit(1)
+
+    subprocess.run(["setfont", "lat2-16"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    subprocess.run(["loadkeys", "pl"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+    detected_disks = get_disks_lsblk()
+    initial_disk = detected_disks[0]["path"] if len(detected_disks) == 1 else None
+    initial_size = detected_disks[0]["size"] if len(detected_disks) == 1 else ""
+    initial_model = detected_disks[0]["model"] if len(detected_disks) == 1 else ""
+
+    state = {
+        "kb_layout": "pl",
+        "sys_locale": "pl_PL.UTF-8",
+        "timezone": "Europe/Warsaw",
+        "hostname": "oksavi",
+        "username": "oksavi",
+        "password": "",
+        "desktop": "kde",
+        "disk": initial_disk,
+        "disk_size": initial_size,
+        "disk_model": initial_model,
+        "filesystem": "btrfs",
+        "nvidia": "none",
+    }
+
+    while True:
+        print_header("Menu Glowne - Przygotowanie do instalacji")
+        net_ok = check_internet()
+        desk_prof = DESKTOP_PROFILES.get(state["desktop"], DESKTOP_PROFILES["kde"])
+
+        if net_ok:
+            net_badge = f"{G_BG} POLACZONO {RESET}"
+        else:
+            net_badge = f"{WHITE}Brak sieci (wymagana dla KDE Plasma - polacz sie tutaj){RESET}"
+
+        lang_badge = "Polski" if state["sys_locale"].startswith("pl") else "Angielski"
+        user_badge = f"{G_BG} GOTOWE {RESET} {WHITE}Konto '{state['username']}'{RESET}" if state["password"] else f"{WHITE}[Kliknij 3, aby utworzyc swoje konto i haslo]{RESET}"
+        desk_badge = f"{WHITE}{desk_prof['name']}{RESET} ({G_BRIGHT}{'Zalecany - z Internetu' if state['desktop'] == 'kde' else ('Alpha/Beta - z nosnika' if state['desktop'] == 'okay-de' else ('Minimalny CLI' if state['desktop'] == 'none' else 'Opcjonalny - z Internetu'))}{RESET})"
+        disk_badge = f"{G_BG} GOTOWE {RESET} {WHITE}Dysk {state['disk']} ({state['disk_size']}){RESET}" if state["disk"] else f"{WHITE}[Kliknij 5, aby wybrac dysk]{RESET}"
+
+        print(f"  Witaj! Ten kreator pomoze Ci latwo zainstalowac system OKsavi Linux.")
+        print(f"  {G_BRIGHT}Wystarczy naciskac klawisz Enter, aby przejsc przez kolejne kroki:{RESET}\n")
+        print(f"    {G_BRIGHT}1){RESET} Polaczenie z Internetem (Wi-Fi):       {net_badge}")
+        print(f"    {G_BRIGHT}2){RESET} Jezyk systemu:                         {WHITE}{lang_badge}{RESET}")
+        print(f"    {G_BRIGHT}3){RESET} Twoje konto uzytkownika i haslo:       {user_badge}")
+        print(f"    {G_BRIGHT}4){RESET} Wybor pulpitu (KDE / Inne / Brak):     {desk_badge}")
+        print(f"    {G_BRIGHT}5){RESET} Dysk, na ktorym instalujemy:           {disk_badge}")
+        print(f"    {G_BRIGHT}6){RESET} {WHITE}Podsumowanie i start instalacji{RESET}")
+        print(f"    {G_BRIGHT}7){RESET} Uklad klawiatury:                      {WHITE}{KEYBOARDS[state['kb_layout']][0]}{RESET}")
+        print(f"    {G_BRIGHT}0){RESET} {WHITE}Zamknij instalator{RESET}\n")
+
+        if not state["password"]:
+            default_opt = "3"
+            hint = "3 - utworz swoje konto i haslo"
+        elif not state["disk"]:
+            default_opt = "5"
+            hint = "5 - wybierz dysk"
+        else:
+            default_opt = "6"
+            hint = "6 - przejdz do podsumowania i zainstaluj"
+
+        try:
+            choice = input(f"  {G_BRIGHT}-> Wpisz numer opcji [Nacisnij sam Enter = {hint}]: {RESET}").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            sys.exit(0)
+
+        if not choice:
+            choice = default_opt
+
+        if choice in ("0", "q"):
+            print("\nZamykanie instalatora. Aby wrocic w dowolnej chwili, wpisz: oksavi-install")
+            sys.exit(0)
+        elif choice == "1":
+            run_wifi_tool()
+        elif choice == "2":
+            menu_language(state)
+        elif choice == "3":
+            if menu_user_account(state):
+                if not state["disk"]:
+                    if select_disk_tui(state):
+                        menu_summary(state)
+                else:
+                    menu_summary(state)
+        elif choice == "4":
+            menu_desktop(state)
+        elif choice == "7":
+            menu_keyboard(state)
+        elif choice == "5":
+            if select_disk_tui(state) and state["password"]:
+                menu_summary(state)
+        elif choice == "6":
+            if not state["password"]:
+                if not menu_user_account(state):
+                    continue
+            if not state["disk"]:
+                if not select_disk_tui(state):
+                    continue
+            menu_summary(state)
+
+
+if __name__ == "__main__":
+    main()

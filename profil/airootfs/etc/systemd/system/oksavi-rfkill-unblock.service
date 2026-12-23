@@ -1,0 +1,14 @@
+[Unit]
+Description=OKsavi Linux Radio Unblock (Wi-Fi & Bluetooth)
+DefaultDependencies=no
+After=systemd-udevd.service
+Before=network-pre.target iwd.service NetworkManager.service wpa_supplicant.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/rfkill unblock all
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

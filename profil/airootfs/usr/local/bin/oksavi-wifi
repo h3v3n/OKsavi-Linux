@@ -1,0 +1,462 @@
+#!/usr/bin/env python3
+
+import getpass
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+G_BRIGHT = "\033[1;32m"
+G_DARK = "\033[0;32m"
+G_BG = "\033[42;30m"
+WHITE = "\033[1;37m"
+RESET = "\033[0m"
+
+ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+
+
+def strip_ansi(text):
+    if not text:
+        return ""
+    return ANSI_ESCAPE_RE.sub("", text)
+
+
+def clear_screen():
+    subprocess.run(["clear"], check=False)
+
+
+def run_quiet(cmd, timeout=6):
+    try:
+        res = subprocess.run(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+            check=False,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def run_capture(cmd, timeout=8):
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return res.returncode, res.stdout or "", res.stderr or ""
+    except (OSError, subprocess.TimeoutExpired):
+        return 1, "", ""
+
+
+def print_logo_header():
+    clear_screen()
+    print(f"  {G_BRIGHT}=============================================================================={RESET}")
+    print(f"   {G_BRIGHT}    .::====::.     {WHITE}OKsavi{RESET} {G_BRIGHT}linux{RESET}")
+    print(f"   {G_BRIGHT}  .==:  /\\  :==.   {G_DARK}----------------------------------------------------------{RESET}")
+    print(f"   {G_BRIGHT} :==   /  \\   ==:  {WHITE}Prosty Kreator Polaczenia z Internetem (oksavi-wifi){RESET}")
+    print(f"   {G_BRIGHT}  .==:/ .. \\:==.   {G_DARK}Wybierz swoja siec domowa Wi-Fi lub sprawdz polaczenie{RESET}")
+    print(f"   {G_BRIGHT}    .::====::.     {RESET}")
+    print(f"  {G_BRIGHT}=============================================================================={RESET}\n")
+
+
+def is_nm_active():
+    _, out, _ = run_capture(["systemctl", "is-active", "NetworkManager.service"], timeout=4)
+    return out.strip() == "active"
+
+
+def check_ethernet_connection():
+    for host in ("1.1.1.1", "8.8.8.8", "archlinux.org"):
+        if run_quiet(["ping", "-c", "1", "-W", "2", host], timeout=4):
+            return True
+    return False
+
+
+def get_interface_status(device):
+    if not device:
+        return "", ""
+
+    ip_addr = ""
+    _, out_ip, _ = run_capture(["ip", "-4", "-o", "addr", "show", "dev", device], timeout=4)
+    for line in out_ip.splitlines():
+        parts = line.split()
+        if "inet" in parts:
+            idx = parts.index("inet")
+            if idx + 1 < len(parts):
+                ip_addr = parts[idx + 1].split("/")[0]
+                break
+
+    ssid = ""
+    _, out_iw, _ = run_capture(["iwctl", "station", device, "show"], timeout=4)
+    for line in strip_ansi(out_iw).splitlines():
+        if "Connected network" in line:
+            vals = line.split("Connected network", 1)
+            if len(vals) > 1:
+                ssid = vals[1].strip()
+                break
+
+    if not ssid:
+        _, out_link, _ = run_capture(["iw", "dev", device, "link"], timeout=4)
+        for line in out_link.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("SSID:"):
+                ssid = stripped.split("SSID:", 1)[1].strip()
+                break
+
+    return ssid, ip_addr
+
+
+def unblock_radio():
+    for target in ("all", "wifi", "wlan"):
+        run_quiet(["rfkill", "unblock", target], timeout=3)
+
+
+def detect_wireless_interfaces():
+    wireless_devs = []
+    net_sys = Path("/sys/class/net")
+    if net_sys.exists():
+        for iface in sorted(net_sys.iterdir()):
+            if (iface / "wireless").exists() or (iface / "phy80211").exists():
+                if iface.name not in wireless_devs:
+                    wireless_devs.append(iface.name)
+
+    _, out_iw, _ = run_capture(["iw", "dev"], timeout=4)
+    for line in out_iw.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("Interface "):
+            parts = stripped.split()
+            if len(parts) >= 2 and parts[1] not in wireless_devs:
+                wireless_devs.append(parts[1])
+
+    return wireless_devs
+
+
+def ensure_wifi_ready():
+    unblock_radio()
+    use_nm = is_nm_active()
+
+    if use_nm:
+        run_quiet(["nmcli", "radio", "wifi", "on"], timeout=5)
+    else:
+        run_quiet(["systemctl", "start", "iwd.service"], timeout=6)
+
+    wireless_devs = detect_wireless_interfaces()
+
+    if not use_nm and wireless_devs:
+        for dev in wireless_devs:
+            run_quiet(["iwctl", "device", dev, "set-property", "Powered", "on"], timeout=4)
+            run_quiet(["ip", "link", "set", dev, "up"], timeout=4)
+
+    return wireless_devs, use_nm
+
+
+def launch_installer():
+    if "--from-installer" in sys.argv:
+        sys.exit(0)
+    installer_bin = Path("/usr/local/bin/oksavi-install")
+    if installer_bin.is_file():
+        os.execv(str(installer_bin), [str(installer_bin)])
+    sys.exit(0)
+
+
+def ask_open_installer():
+    if "--from-installer" in sys.argv:
+        input(f"  {G_BRIGHT}-> Nacisnij [Enter], aby wrocic do konfiguratora oksavi-install...{RESET}")
+        sys.exit(0)
+
+    installer_bin = Path("/usr/local/bin/oksavi-install")
+    if not installer_bin.is_file():
+        sys.exit(0)
+
+    print(f"  {G_DARK}------------------------------------------------------------------------------{RESET}")
+    print(f"  {G_BRIGHT}Czy chcesz teraz przejsc do skryptu {WHITE}oksavi-install{G_BRIGHT}?{RESET}")
+    print(f"  (W {WHITE}oksavi-install{RESET} skonfigurujesz dyski, konto uzytkownika, wybierzesz pulpit")
+    print(f"   i rozpoczniesz instalacje systemu OKsavi Linux na komputerze)\n")
+    print(f"    {G_BRIGHT}[T]{RESET} {WHITE}Tak - otworz konfigurator oksavi-install{RESET}")
+    print(f"    {G_BRIGHT}[N]{RESET} {WHITE}Nie - zakoncz i zostan w wierszu polecen (TTY){RESET}\n")
+
+    while True:
+        try:
+            ans = input(f"  {G_BRIGHT}-> Twoj wybor [T = oksavi-install / N lub Enter = Zostan w konsoli]: {RESET}").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            sys.exit(0)
+
+        if ans in ("t", "tak", "y", "yes", "1"):
+            launch_installer()
+        if ans in ("", "n", "nie", "no", "0", "q"):
+            print(f"\n  Pozostajesz w konsoli. Aby pozniej otworzyc konfigurator, wpisz: {WHITE}oksavi-install{RESET}\n")
+            sys.exit(0)
+        print(f"  {G_BRIGHT}[!] Wpisz T (aby otworzyc oksavi-install) lub N (aby zostac w konsoli).{RESET}")
+
+
+def handle_no_wifi_card():
+    while True:
+        print_logo_header()
+        print(f"  {G_BG} INFORMACJA {RESET} {G_BRIGHT}Nie wykryto bezprzewodowej karty sieciowej (Wi-Fi).{RESET}\n")
+        print(f"  {G_DARK}Sprawdzam, czy komputer jest juz podlaczony do Internetu kablem...{RESET}")
+        eth_ok = check_ethernet_connection()
+        print()
+
+        if eth_ok:
+            print(f"  {G_BG} POLACZONO {RESET} {G_BRIGHT}Wykryto aktywne polaczenie kablowe z Internetem!{RESET}\n")
+            print(f"  Komputer ma juz dostep do sieci (przez kabel Ethernet lub karte VirtualBox).")
+            print(f"  Konfiguracja sieci Wi-Fi nie jest potrzebna.\n")
+        else:
+            print(f"  {G_BRIGHT}[!] Obecnie brak polaczenia z Internetem (brak karty Wi-Fi i brak kabla).{RESET}")
+            print(f"  Dobra wiadomosc: Domyslny pulpit OKay DE jest juz wbudowany w plyte ISO,")
+            print(f"  wiec w skrypcie oksavi-install mozesz zainstalowac system nawet bez sieci!\n")
+            print(f"  Wskazowki, jesli chcesz wlaczyc Internet:")
+            print(f"   - W programie VirtualBox upewnij sie, ze karta sieciowa jest wlaczona (tryb NAT).")
+            print(f"   - Na laptopie sprawdz przycisk Wi-Fi na klawiaturze (Fn + ikonka antenki).")
+            print(f"   - Mozesz tez podlaczyc zwykly kabel od routera - Internet zadziala od razu sam.\n")
+
+        if "--from-installer" in sys.argv:
+            print(f"  {G_BRIGHT}Co chcesz teraz zrobic?{RESET}")
+            print(f"    {G_BRIGHT}[1]{RESET} {WHITE}Wroc do konfiguratora oksavi-install{RESET}")
+            print(f"    {G_BRIGHT}[R]{RESET} {WHITE}Sproboj ponownie wykryc karte Wi-Fi{RESET}\n")
+            try:
+                choice = input(f"  {G_BRIGHT}-> Twoj wybor [Enter = 1 / R = Ponow wykrywanie]: {RESET}").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                sys.exit(0)
+            if choice == "r":
+                unblock_radio()
+                devs, _ = ensure_wifi_ready()
+                if devs:
+                    return
+                continue
+            sys.exit(0)
+
+        print(f"  {G_BRIGHT}Czy chcesz przejsc do skryptu {WHITE}oksavi-install{G_BRIGHT} (konfiguracja dyskow, konta i instalacja)?{RESET}")
+        print(f"    {G_BRIGHT}[T]{RESET} {WHITE}Tak - przejdz do skryptu oksavi-install{RESET}")
+        print(f"    {G_BRIGHT}[N]{RESET} {WHITE}Nie - wyjdz i zostan w wierszu polecen (TTY){RESET}")
+        print(f"    {G_BRIGHT}[R]{RESET} {WHITE}Sproboj ponownie wykryc karte Wi-Fi{RESET}\n")
+
+        try:
+            choice = input(f"  {G_BRIGHT}-> Twoj wybor [T = oksavi-install / N lub Enter = Zostan w konsoli / R = Szukaj Wi-Fi]: {RESET}").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            sys.exit(0)
+
+        if choice in ("t", "tak", "y", "yes", "1"):
+            launch_installer()
+        if choice == "r":
+            unblock_radio()
+            devs, _ = ensure_wifi_ready()
+            if devs:
+                return
+            continue
+        if choice in ("", "n", "nie", "no", "q", "0"):
+            print(f"\n  Pozostajesz w konsoli. Aby pozniej otworzyc konfigurator, wpisz: {WHITE}oksavi-install{RESET}\n")
+            sys.exit(0)
+
+
+def scan_networks(device, use_nm):
+    networks = []
+    seen_ssids = set()
+    if not device:
+        return networks
+
+    if use_nm:
+        _, out_nm, _ = run_capture(
+            ["nmcli", "-t", "-f", "SSID,SECURITY,BARS", "device", "wifi", "list", "--rescan", "yes"],
+            timeout=10,
+        )
+        for line in out_nm.splitlines():
+            parts = line.split(":")
+            if len(parts) >= 3:
+                ssid = ":".join(parts[:-2]).strip()
+                security = parts[-2].strip() or "open"
+                signal = parts[-1].strip() or "****"
+                if ssid and ssid not in seen_ssids:
+                    seen_ssids.add(ssid)
+                    networks.append((ssid, security, signal))
+        return networks
+
+    run_quiet(["iwctl", "station", device, "scan"], timeout=5)
+    time.sleep(1.5)
+    _, out_iw, _ = run_capture(["iwctl", "station", device, "get-networks"], timeout=6)
+    clean_lines = [strip_ansi(line).rstrip() for line in out_iw.splitlines()]
+
+    for line in clean_lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("-") or "Available networks" in stripped:
+            continue
+        if "Network name" in stripped and "Security" in stripped:
+            continue
+
+        if stripped.startswith(">"):
+            stripped = stripped[1:].strip()
+
+        parts = re.split(r"\s{2,}", stripped)
+        if len(parts) >= 3:
+            ssid = parts[0].strip()
+            security = parts[-2].strip()
+            signal = parts[-1].strip()
+            if ssid and ssid not in seen_ssids:
+                seen_ssids.add(ssid)
+                networks.append((ssid, security, signal))
+        elif len(parts) == 2:
+            ssid = parts[0].strip()
+            security = parts[1].strip()
+            if ssid and ssid not in seen_ssids:
+                seen_ssids.add(ssid)
+                networks.append((ssid, security, "****"))
+
+    return networks
+
+
+def connect_to_network(device, ssid, security, use_nm):
+    if not device or not ssid:
+        return False
+
+    print()
+    sec_lower = (security or "").lower()
+    is_open = sec_lower in ("open", "none", "", "--")
+
+    if is_open:
+        print(f"  {G_BRIGHT}Laczenie z otwarta siecia Wi-Fi '{ssid}'...{RESET}")
+        cmd = (
+            ["nmcli", "device", "wifi", "connect", ssid]
+            if use_nm
+            else ["iwctl", "station", device, "connect", ssid]
+        )
+    else:
+        print(f"  {G_DARK}Wskazowka: Podczas wpisywania hasla na ekranie nie pojawiaja sie gwiazdki.{RESET}")
+        print(f"  {G_DARK}Po prostu wpisz haslo i nacisnij klawisz Enter.{RESET}")
+        try:
+            password = getpass.getpass(f"  {G_BRIGHT}-> Haslo do sieci Wi-Fi '{WHITE}{ssid}{G_BRIGHT}': {RESET}")
+        except (EOFError, KeyboardInterrupt):
+            print("\nAnulowano wpisywanie hasla.")
+            return False
+        if not password:
+            print(f"\n  {G_BRIGHT}[!] Nie wpisano zadnego hasla. Ta siec wymaga podania hasla.{RESET}")
+            return False
+        print(f"\n  {G_BRIGHT}Laczenie z siecia '{ssid}', prosze chwile zaczekac...{RESET}")
+        cmd = (
+            ["nmcli", "device", "wifi", "connect", ssid, "password", password]
+            if use_nm
+            else ["iwctl", f"--passphrase={password}", "station", device, "connect", ssid]
+        )
+
+    rc, out_txt, err_txt = run_capture(cmd, timeout=20)
+    if rc != 0:
+        err_clean = strip_ansi(err_txt or out_txt).strip()
+        print(f"\n  {G_BRIGHT}[!] Nie udalo sie polaczyc z siecia '{ssid}'.{RESET}")
+        if err_clean:
+            print(f"  Szczegoly: {err_clean}")
+        print(f"  Co warto sprawdzic:")
+        print(f"   - Sprawdz, czy w hasle nie ma literowki (duze i male litery maja znaczenie).")
+        print(f"   - Jesli zasieg jest slaby (jedna gwiazdka *), podejdz blizej routera i sprobuj ponownie.\n")
+        return False
+
+    print(f"  {G_BRIGHT}[OK] Polaczono z Wi-Fi! Pobieranie ustawien sieciowych...{RESET}")
+    time.sleep(2.5)
+    return True
+
+
+def main():
+    run_quiet(["setfont", "lat2-16"], timeout=3)
+    unblock_radio()
+    while True:
+        print_logo_header()
+        print(f"  {G_DARK}Wlaczanie karty Wi-Fi i wyszukiwanie dostepnych sieci w okolicy...{RESET}")
+        devs, use_nm = ensure_wifi_ready()
+
+        if not devs:
+            handle_no_wifi_card()
+            devs, use_nm = ensure_wifi_ready()
+            if not devs:
+                sys.exit(0)
+
+        device = devs[0]
+        networks = scan_networks(device, use_nm)
+        connected_ssid, ip_addr = get_interface_status(device)
+
+        print_logo_header()
+        print(f"  {G_BRIGHT}Twoja karta Wi-Fi:{RESET}   {WHITE}{device}{RESET}")
+        if connected_ssid or ip_addr:
+            status_str = f"Polaczono z '{connected_ssid}'" if connected_ssid else "Polaczono"
+            ip_str = f" (Adres IP: {ip_addr})" if ip_addr else " (Trwa pobieranie adresu)"
+            print(f"  {G_BRIGHT}Status Internetu:{RESET}    {G_BG} POLACZONO {RESET} {WHITE}{status_str}{ip_str}{RESET}\n")
+        else:
+            print(f"  {G_BRIGHT}Status Internetu:{RESET}    {WHITE}Niepolaczono - wpisz numer swojej sieci z listy ponizej{RESET}\n")
+
+        if networks:
+            print(f"  {G_BRIGHT}Znalezione sieci Wi-Fi:{RESET}")
+            print(f"  {G_DARK}------------------------------------------------------------------------------{RESET}")
+            for idx, (ssid, security, signal) in enumerate(networks, start=1):
+                sec_label = "Siec otwarta" if security.lower() in ("open", "none", "--") else "Chroniona haslem"
+                print(f"    {G_BRIGHT}[{idx}]{RESET} {WHITE}{ssid:<32}{RESET}  {G_DARK}{sec_label:<20} Zasieg: {G_BRIGHT}{signal}{RESET}")
+            print(f"  {G_DARK}------------------------------------------------------------------------------{RESET}")
+        else:
+            print(f"  {G_BRIGHT}[!] Nie znaleziono zadnych sieci Wi-Fi w poblizu. Wpisz R, aby poszukac jeszcze raz.{RESET}")
+
+        print(f"\n  {G_BRIGHT}Co mozesz wpisac:{RESET}")
+        if networks:
+            print(f"    {G_BRIGHT}[1-{len(networks)}]{RESET} {WHITE}Wpisz numer sieci z listy{RESET}, aby sie z nia polaczyc")
+        print(f"    {G_BRIGHT}[R]{RESET}   {WHITE}Szukaj sieci jeszcze raz{RESET} (odswiez liste)")
+        print(f"    {G_BRIGHT}[M]{RESET}   {WHITE}Wpisz nazwe sieci recznie{RESET} (jesli Twoja siec jest ukryta)")
+        print(f"    {G_BRIGHT}[T]{RESET}   {WHITE}Sprawdz, czy Internet dziala{RESET} (test polaczenia)")
+        print(f"    {G_BRIGHT}[I]{RESET}   {WHITE}Przejdz do konfiguratora oksavi-install{RESET} (dyski, konto, instalacja)")
+        print(f"    {G_BRIGHT}[Q]{RESET}   {WHITE}Zamknij kreator Wi-Fi i zostan w konsoli{RESET}\n")
+
+        try:
+            choice = input(f"  {G_BRIGHT}-> Wpisz numer sieci lub litere [R / M / T / I / Q] i nacisnij Enter: {RESET}").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nZamykanie kreatora Wi-Fi.")
+            sys.exit(0)
+
+        if not choice or choice.lower() == "r":
+            continue
+        if choice.lower() == "q":
+            sys.exit(0)
+        if choice.lower() == "i":
+            launch_installer()
+        if choice.lower() == "t":
+            print()
+            subprocess.run(["ping", "-c", "4", "google.com"], check=False)
+            print()
+            input(f"  {G_BRIGHT}-> Nacisnij [Enter], aby wrocic do listy sieci...{RESET}")
+            continue
+        if choice.lower() == "m":
+            try:
+                ssid = input(f"  {G_BRIGHT}-> Wpisz dokladna nazwe swojej sieci Wi-Fi: {RESET}").strip()
+            except (EOFError, KeyboardInterrupt):
+                continue
+            if not ssid:
+                continue
+            if connect_to_network(device, ssid, "psk", use_nm):
+                break
+            input(f"  {G_BRIGHT}-> Nacisnij [Enter], aby wrocic do listy sieci...{RESET}")
+            continue
+
+        if choice.isdigit() and 1 <= int(choice) <= len(networks):
+            ssid, security, _sig = networks[int(choice) - 1]
+            if connect_to_network(device, ssid, security, use_nm):
+                break
+            input(f"  {G_BRIGHT}-> Nacisnij [Enter], aby wrocic do listy sieci...{RESET}")
+        else:
+            print(f"  {G_BRIGHT}[!] Nie rozpoznano wyboru. Wpisz numer sieci z listy albo litere R, M, T, I lub Q.{RESET}")
+            time.sleep(1.2)
+
+    print(f"\n  {G_BRIGHT}Sprawdzam polaczenie z Internetem:{RESET}\n")
+    ping_res = subprocess.run(["ping", "-c", "3", "-W", "2", "google.com"], check=False)
+    print()
+    if ping_res.returncode == 0:
+        print(f"  {G_BG} GOTOWE {RESET} {G_BRIGHT}Polaczenie z Internetem dziala prawidlowo!{RESET}\n")
+    else:
+        print(f"  {G_BRIGHT}[!] Polaczono z Wi-Fi, ale router nie odpowiada jeszcze z Internetu.{RESET}")
+        print(f"  Mozesz i tak skonfigurowac i zainstalowac system - OKay DE dziala offline!\n")
+
+    ask_open_installer()
+
+
+if __name__ == "__main__":
+    main()

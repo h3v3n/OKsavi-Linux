@@ -1,0 +1,15 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = filesystem
+Target = lsb-release
+Target = pacman
+Target = grub
+Target = python
+
+[Action]
+Description = Applying OKsavi Linux branding and linux-lts lock...
+When = PostTransaction
+Depends = python
+Exec = /usr/bin/python3 /usr/local/share/oksavi/setup-oksavi.py

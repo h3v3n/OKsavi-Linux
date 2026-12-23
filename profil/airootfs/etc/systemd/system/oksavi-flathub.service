@@ -1,0 +1,14 @@
+[Unit]
+Description=OKsavi Linux Flathub Repository Auto-Setup
+After=network.target
+ConditionPathExists=!/run/archiso/bootmnt
+ConditionPathExists=!/var/lib/flatpak/repo/flathub.trustedkeys.gpg
+
+[Service]
+Type=oneshot
+TimeoutStartSec=12
+ExecStart=/usr/bin/env bash -c 'command -v flatpak >/dev/null 2>&1 && timeout 10 flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo || true'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

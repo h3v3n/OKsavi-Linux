@@ -1,0 +1,10 @@
+[Unit]
+Description=dubler: nocny test aktualizacji systemu
+
+[Timer]
+OnCalendar=*-*-* 03:30
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

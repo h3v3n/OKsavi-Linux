@@ -1,0 +1,42 @@
+# Oksavi Linux – lokalny PKGBUILD (z drzewa źródeł: cd contrib && makepkg)
+pkgname=dubler
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Oksavi (wczesna wersja): test pacman -Syu na efemerycznym snapshocie Btrfs w systemd-nspawn przed prawdziwą aktualizacją'
+arch=('x86_64')
+license=('GPL-3.0-or-later')
+depends=('pacman' 'systemd' 'btrfs-progs' 'coreutils' 'gcc-libs' 'glibc')
+optdepends=(
+  'xorg-server-xvfb: backend xvfb-run dla aplikacji X11'
+  'weston: backend weston --backend=headless'
+  'cage: backend cage (kiosk Wayland)'
+)
+makedepends=('cargo')
+backup=('etc/dubler.toml')
+install=dubler.install
+
+_src() { cd "$startdir/.."; }
+
+prepare() {
+  _src
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  _src
+  CARGO_TARGET_DIR=target cargo build --frozen --release
+}
+
+check() {
+  _src
+  cargo test --frozen --release
+}
+
+package() {
+  _src
+  install -Dm755 target/release/dubler "$pkgdir/usr/bin/dubler"
+  install -Dm644 contrib/dubler.service "$pkgdir/usr/lib/systemd/system/dubler.service"
+  install -Dm644 contrib/dubler.timer "$pkgdir/usr/lib/systemd/system/dubler.timer"
+  install -Dm644 contrib/dubler.toml "$pkgdir/etc/dubler.toml"
+  install -dm700 "$pkgdir/var/lib/dubler"
+}

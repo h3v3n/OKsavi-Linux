@@ -1,0 +1,15 @@
+[package]
+name = "oksavi-welcome"
+version = "1.0.0"
+edition = "2021"
+description = "Aplikacja powitalna OKsavi Linux"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+eframe = "0.29"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

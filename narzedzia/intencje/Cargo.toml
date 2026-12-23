@@ -1,0 +1,40 @@
+[package]
+name = "intencje"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Oksavi Linux: konfiguracja jako lista intencji użytkownika — automatyczne scalanie plików .pacnew"
+license = "GPL-3.0-or-later"
+readme = "README.md"
+
+[[bin]]
+name = "intencje"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
+diffy = "0.5.2"
+indexmap = "2.15.0"
+lzma-rs = "0.3.0"
+rustix = { version = "1", features = ["fs"] }
+ruzstd = "0.9.1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+tar = "0.4.47"
+tempfile = "3.27.0"
+toml = "1.2.3"
+toml_edit = "0.25.22"
+walkdir = "3.1.1"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

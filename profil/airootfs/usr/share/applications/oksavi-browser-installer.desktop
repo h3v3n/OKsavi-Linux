@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Instalator Przeglądarek
+Name[en]=Browser Installer
+GenericName=Instalator przeglądarek internetowych
+GenericName[en]=Web Browser Installer
+Comment=Wybierz i zainstaluj przeglądarkę internetową jednym kliknięciem
+Comment[en]=Pick and install a web browser with one click
+Exec=oksavi-browser-installer
+Icon=oksavi-browser-installer
+Terminal=false
+Categories=Network;System;PackageManager;
+Keywords=browser;przeglądarka;brave;firefox;chrome;install;instalator;
+StartupNotify=true
+StartupWMClass=oksavi-browser-installer

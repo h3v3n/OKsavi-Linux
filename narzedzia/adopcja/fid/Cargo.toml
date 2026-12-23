@@ -1,0 +1,17 @@
+[package]
+name = "adopcja-fid"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Oksavi Linux / adopcja: jedyne wywołanie systemowe wymagające unsafe (open_by_handle_at)"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+libc = "0.2"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"

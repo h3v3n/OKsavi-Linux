@@ -1,0 +1,64 @@
+# Konfiguracja adopcja (Oksavi Linux) – /etc/adopcja.toml
+
+# Katalogi obserwowane rekurencyjnie (daemon i `adopcja run`). Daemon
+# zakłada znacznik fanotify na całym systemie plików każdego z nich.
+watch = ["/usr", "/etc", "/opt"]
+
+# Wzorce glob na pełnej ścieżce; `*` nie przechodzi przez `/`, `**` tak.
+# Pliki tymczasowe i generowane (cache, bazy, stan usług).
+exclude = [
+    "**/*.tmp",
+    "**/*.temp",
+    "**/*.swp",
+    "**/*~",
+    "**/.#*",
+    "**/*.part",
+    "**/__pycache__/**",
+    "**/*.pyc",
+    "**/.cache/**",
+    "**/*.cache",
+    "/usr/lib/locale/locale-archive",
+    "/usr/lib/modules/**",
+    "/usr/lib/udev/hwdb.bin",
+    "/usr/share/mime/*",
+    "/usr/share/mime/[!p]*/**",
+    "/usr/share/glib-2.0/schemas/gschemas.compiled",
+    "/usr/share/info/dir",
+    "/usr/share/fonts/**/fonts.dir",
+    "/usr/share/fonts/**/fonts.scale",
+    "/usr/share/fonts/**/.uuid",
+    "/etc/ld.so.cache",
+    "/etc/resolv.conf",
+    "/etc/adjtime",
+    "/etc/machine-id",
+    "/etc/localtime",
+    "/etc/mtab",
+    "/etc/.pwd.lock",
+    "/etc/*-",
+    "/etc/udev/hwdb.bin",
+    "/etc/pacman.d/gnupg/**",
+    "/etc/pacman.d/dubler-ignore.conf",
+    "/etc/oksavi/**",
+    "/etc/systemd/system/*.wants/**",
+    "/etc/systemd/system/*.requires/**",
+    "/etc/systemd/user/*.wants/**",
+    "/etc/ssl/certs/**",
+    "/etc/ca-certificates/extracted/**",
+    "/etc/ssh/ssh_host_*",
+    "/etc/NetworkManager/system-connections/**",
+    "/etc/cups/**",
+    "/etc/lvm/archive/**",
+    "/etc/lvm/backup/**",
+]
+
+# Sesja (grupa procesów) jest zamykana po tylu sekundach bez nowych zapisów.
+idle_timeout_secs = 10
+
+# Zapisy tych procesów i ich potomków są ignorowane.
+ignore_processes = [
+    "pacman", "makepkg", "yay", "paru", "pamac", "pamac-daemon", "pikaur", "aura",
+    "trizen", "packagekitd", "adopcja",
+]
+
+# Prefiks nazw paczek tworzonych bez --name.
+package_prefix = "adopcja-"

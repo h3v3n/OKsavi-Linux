@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -e
+
+if [ $# -eq 0 ]; then
+    echo "Uzycie: oksavi-game-launch <polecenie_gry> [argumenty...]"
+    exit 1
+fi
+
+RENDER_W="${GAME_RENDER_W:-1280}"
+RENDER_H="${GAME_RENDER_H:-720}"
+OUTPUT_W="${GAME_OUTPUT_W:-1920}"
+OUTPUT_H="${GAME_OUTPUT_H:-1080}"
+FSR_SHARPNESS="${GAME_FSR_SHARPNESS:-5}"
+
+if command -v gamescope >/dev/null 2>&1; then
+    exec gamescope \
+        -w "${RENDER_W}" -h "${RENDER_H}" \
+        -W "${OUTPUT_W}" -H "${OUTPUT_H}" \
+        -F fsr \
+        --sharpness "${FSR_SHARPNESS}" \
+        -f \
+        -- gamemoderun "$@"
+else
+    exec gamemoderun "$@"
+fi

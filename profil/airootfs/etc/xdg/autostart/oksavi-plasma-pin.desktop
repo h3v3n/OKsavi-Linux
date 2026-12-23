@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=OKsavi Plasma Pin
+Exec=/usr/local/bin/oksavi-plasma-pin
+OnlyShowIn=KDE;
+NoDisplay=true
+X-KDE-autostart-phase=2

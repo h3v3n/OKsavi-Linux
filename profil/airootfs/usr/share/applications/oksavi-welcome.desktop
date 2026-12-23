@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Powitanie OKsavi Linux
+Name[en]=OKsavi Linux Welcome
+GenericName=Ekran powitalny systemu OKsavi Linux
+GenericName[en]=OKsavi Linux Welcome Screen
+Comment=Szybki start, otwieranie Instalatora Przeglądarek i terminala
+Comment[en]=Quick start, open Browser Installer and terminal
+Exec=oksavi-welcome
+Icon=oksavi-welcome
+Terminal=false
+Categories=System;Utility;
+Keywords=welcome;powitanie;oksavi;start;
+StartupNotify=true
+StartupWMClass=oksavi-welcome
