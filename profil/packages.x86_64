@@ -108,6 +108,10 @@ nmap
 noto-fonts
 ntfsprogs
 nvme-cli
+oksavi-aktualizacje
+oksavi-apps
+oksavi-keyring
+oksavi-settings
 openconnect
 openssh
 openvpn
@@ -203,5 +207,6 @@ xorg-server
 xorg-server-xvfb
 xorg-xinit
 xorg-xwayland
+yay
 zram-generator
 zsh

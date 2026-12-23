@@ -184,50 +184,6 @@ SAFE_SUDOERS_TEXT = "%wheel ALL=(ALL:ALL) ALL\n"
 OKAY_DE_SUDOERS_NAME = "99-okay-de"
 OKAY_DE_POLKIT_NAME = "99-okay-de.rules"
 
-# Zawezona regula Polkit: bez pytania o haslo tylko zasilanie, profile energii i siec
-# dla lokalnej, aktywnej sesji uzytkownika z grupy wheel. Wszystko inne (np. pkexec)
-# przechodzi do domyslnych regul, ktore wymagaja hasla administratora.
-SAFE_POLKIT_RULES_TEXT = """/* OKsavi Linux / OKay DE - zawezone uprawnienia Polkit dla grupy wheel.
- * Bez hasla: wylaczanie/restart/uspienie, profile zasilania i NetworkManager,
- * wylacznie dla lokalnej i aktywnej sesji. Pozostale akcje wymagaja hasla.
- */
-polkit.addRule(function(action, subject) {
-    if (!subject.isInGroup("wheel") || !subject.local || !subject.active) {
-        return polkit.Result.NOT_HANDLED;
-    }
-    var allowed = [
-        "org.freedesktop.login1.power-off",
-        "org.freedesktop.login1.power-off-multiple-sessions",
-        "org.freedesktop.login1.reboot",
-        "org.freedesktop.login1.reboot-multiple-sessions",
-        "org.freedesktop.login1.suspend",
-        "org.freedesktop.login1.suspend-multiple-sessions",
-        "org.freedesktop.login1.hibernate",
-        "org.freedesktop.login1.hibernate-multiple-sessions",
-        "net.hadess.PowerProfiles.switch-profile",
-        "net.hadess.PowerProfiles.hold-profile",
-        "org.freedesktop.UPower.PowerProfiles.switch-profile",
-        "org.freedesktop.UPower.PowerProfiles.hold-profile"
-    ];
-    if (allowed.indexOf(action.id) >= 0) {
-        return polkit.Result.YES;
-    }
-    if (action.id.indexOf("org.freedesktop.NetworkManager.") === 0) {
-        return polkit.Result.YES;
-    }
-    return polkit.Result.NOT_HANDLED;
-});
-"""
-
-# Pliki integracji z KDE Plasma - instalowane wylacznie przy wyborze pulpitu KDE.
-KDE_ONLY_FILES = [
-    ("/usr/local/bin/oksavi-plasma-pin", "usr/local/bin/oksavi-plasma-pin", 0o755),
-    ("/usr/share/plasma/shells/org.kde.plasma.desktop/contents/updates/oksavi-pin-browser-installer.js", "usr/share/plasma/shells/org.kde.plasma.desktop/contents/updates/oksavi-pin-browser-installer.js", 0o644),
-    ("/etc/xdg/autostart/oksavi-plasma-pin.desktop", "etc/xdg/autostart/oksavi-plasma-pin.desktop", 0o644),
-    ("/usr/local/share/oksavi/pin-browser-installer.js", "usr/local/share/oksavi/pin-browser-installer.js", 0o644),
-    ("/etc/xdg/baloofilerc", "etc/xdg/baloofilerc", 0o644),
-]
-
 # Sterowniki NVIDIA (wymagaja Internetu - nie sa wbudowane w nosnik).
 # Uwaga: Arch Linux udostepnia w oficjalnych repozytoriach juz tylko moduly "open"
 # (nvidia-open-dkms) - obsluguja one karty od serii GTX 16xx / RTX 20xx (Turing) wzwyz.
@@ -351,7 +307,7 @@ def check_internet(force=False):
 
 
 def run_wifi_tool():
-    subprocess.run(["/usr/local/bin/oksavi-wifi", "--from-installer"], check=False)
+    subprocess.run(["/usr/bin/oksavi-wifi", "--from-installer"], check=False)
     invalidate_internet_cache()
 
 
@@ -962,6 +918,17 @@ def clean_live_iso_artifacts(target_root):
         target_root / "etc" / "systemd" / "system" / "sddm.service",
         target_root / "etc" / "systemd" / "system" / "display-manager.service",
         target_root / "etc" / "sddm.conf.d",
+        # tylko dla plyty startowej - w zainstalowanym systemie bylyby luznymi plikami bez pakietu
+        target_root / "usr" / "local" / "bin" / "oksavi-install",
+        target_root / "usr" / "local" / "bin" / "choose-mirror",
+        target_root / "usr" / "local" / "bin" / "Installation_guide",
+        target_root / "usr" / "local" / "bin" / "livecd-sound",
+        target_root / "usr" / "local" / "share" / "livecd-sound",
+        target_root / "etc" / "motd",
+        target_root / "etc" / "systemd" / "system" / "livecd-alsa-unmuter.service",
+        target_root / "etc" / "systemd" / "system" / "sound.target.wants" / "livecd-alsa-unmuter.service",
+        target_root / "etc" / "systemd" / "system" / "systemd-networkd-wait-online.service.d",
+        target_root / "etc" / "pacman.d" / "hooks" / "uncomment-mirrors.hook",
     ]
     for item in to_remove:
         try:
@@ -1138,12 +1105,8 @@ def harden_privileges(target_root):
     sudoers_file.write_text(SAFE_SUDOERS_TEXT, encoding="utf-8")
     os.chmod(sudoers_file, 0o440)
 
-    for rules_dir in (target_root / "etc" / "polkit-1" / "rules.d", target_root / "usr" / "share" / "polkit-1" / "rules.d"):
-        rules_file = rules_dir / OKAY_DE_POLKIT_NAME
-        if rules_file.exists() or rules_dir == target_root / "etc" / "polkit-1" / "rules.d":
-            rules_dir.mkdir(parents=True, exist_ok=True)
-            rules_file.write_text(SAFE_POLKIT_RULES_TEXT, encoding="utf-8")
-            os.chmod(rules_file, 0o644)
+    # Zawezone reguly Polkit sa w pakiecie oksavi-settings; luzne (np. z OKay DE) usuwamy.
+    (target_root / "etc" / "polkit-1" / "rules.d" / OKAY_DE_POLKIT_NAME).unlink(missing_ok=True)
 
     run_critical(["arch-chroot", str(target_root), "visudo", "-c"], "weryfikacja konfiguracji sudo (visudo -c)",
                  stdout=subprocess.DEVNULL)
@@ -1388,134 +1351,8 @@ def write_fstab(target_root):
         f.write("\n".join(lines).rstrip() + "\n")
 
 
-def copy_oksavi_target_files(target_root, desktop_id):
-    files_to_copy = [
-        ("/usr/share/pixmaps/oksavi-logo.png", "usr/share/pixmaps/oksavi-logo.png", 0o644),
-        ("/usr/share/pixmaps/oksavi-splash.png", "usr/share/pixmaps/oksavi-splash.png", 0o644),
-        ("/usr/share/pixmaps/oksavilinux.png", "usr/share/pixmaps/oksavilinux.png", 0o644),
-        ("/usr/share/pixmaps/oksavilinux.svg", "usr/share/pixmaps/oksavilinux.svg", 0o644),
-        ("/usr/share/pixmaps/oksavi-emblem.png", "usr/share/pixmaps/oksavi-emblem.png", 0o644),
-        ("/usr/share/pixmaps/oksavi-welcome.svg", "usr/share/pixmaps/oksavi-welcome.svg", 0o644),
-        ("/usr/share/backgrounds/oksavi/oksavi-wallpaper.png", "usr/share/backgrounds/oksavi/oksavi-wallpaper.png", 0o644),
-        ("/usr/local/share/oksavi/oksavi-logo.bgra.gz", "usr/local/share/oksavi/oksavi-logo.bgra.gz", 0o644),
-        ("/usr/local/bin/oksavi-bootsplash", "usr/local/bin/oksavi-bootsplash", 0o755),
-        ("/usr/local/bin/oksavi-wifi", "usr/local/bin/oksavi-wifi", 0o755),
-        ("/usr/local/bin/oksavi-browser-installer", "usr/local/bin/oksavi-browser-installer", 0o755),
-        ("/usr/local/bin/oksavi-welcome", "usr/local/bin/oksavi-welcome", 0o755),
-        ("/usr/bin/yay", "usr/bin/yay", 0o755),
-        ("/usr/local/share/oksavi/setup-oksavi.py", "usr/local/share/oksavi/setup-oksavi.py", 0o755),
-        ("/usr/local/share/oksavi/oksavi-ascii.txt", "usr/local/share/oksavi/oksavi-ascii.txt", 0o644),
-        ("/usr/share/applications/oksavi-browser-installer.desktop", "usr/share/applications/oksavi-browser-installer.desktop", 0o644),
-        ("/usr/share/applications/oksavi-welcome.desktop", "usr/share/applications/oksavi-welcome.desktop", 0o644),
-        ("/usr/share/icons/hicolor/scalable/apps/oksavi-browser-installer.svg", "usr/share/icons/hicolor/scalable/apps/oksavi-browser-installer.svg", 0o644),
-        ("/usr/share/icons/hicolor/scalable/apps/oksavi-welcome.svg", "usr/share/icons/hicolor/scalable/apps/oksavi-welcome.svg", 0o644),
-        ("/usr/share/icons/hicolor/scalable/apps/oksavilinux.svg", "usr/share/icons/hicolor/scalable/apps/oksavilinux.svg", 0o644),
-        ("/usr/share/icons/hicolor/scalable/apps/distributor-logo.svg", "usr/share/icons/hicolor/scalable/apps/distributor-logo.svg", 0o644),
-        ("/usr/share/icons/hicolor/256x256/apps/oksavilinux.png", "usr/share/icons/hicolor/256x256/apps/oksavilinux.png", 0o644),
-        ("/usr/share/icons/hicolor/128x128/apps/oksavilinux.png", "usr/share/icons/hicolor/128x128/apps/oksavilinux.png", 0o644),
-        ("/usr/share/icons/hicolor/64x64/apps/oksavilinux.png", "usr/share/icons/hicolor/64x64/apps/oksavilinux.png", 0o644),
-        ("/usr/share/icons/hicolor/48x48/apps/oksavilinux.png", "usr/share/icons/hicolor/48x48/apps/oksavilinux.png", 0o644),
-        ("/usr/share/pixmaps/oksavi-browser-installer.svg", "usr/share/pixmaps/oksavi-browser-installer.svg", 0o644),
-        ("/etc/xdg/autostart/oksavi-welcome-autostart.desktop", "etc/xdg/autostart/oksavi-welcome-autostart.desktop", 0o644),
-        ("/etc/xdg/kcm-about-distrorc", "etc/xdg/kcm-about-distrorc", 0o644),
-        ("/etc/pacman.d/hooks/50-oksavi-branding.hook", "etc/pacman.d/hooks/50-oksavi-branding.hook", 0o644),
-        ("/etc/NetworkManager/conf.d/wifi_backend.conf", "etc/NetworkManager/conf.d/wifi_backend.conf", 0o644),
-        ("/etc/xdg/fastfetch/config.jsonc", "etc/xdg/fastfetch/config.jsonc", 0o644),
-        ("/etc/profile.d/oksavi-fastfetch.sh", "etc/profile.d/oksavi-fastfetch.sh", 0o644),
-        ("/etc/skel/.bashrc", "etc/skel/.bashrc", 0o644),
-        ("/etc/skel/.zshrc", "etc/skel/.zshrc", 0o644),
-        ("/etc/sysctl.d/99-workstation-stability.conf", "etc/sysctl.d/99-workstation-stability.conf", 0o644),
-        ("/etc/sysctl.d/99-oksavi-memory.conf", "etc/sysctl.d/99-oksavi-memory.conf", 0o644),
-        ("/etc/sysctl.d/99-oksavi-performance.conf", "etc/sysctl.d/99-oksavi-performance.conf", 0o644),
-        ("/etc/sysctl.d/99-oksavi.conf", "etc/sysctl.d/99-oksavi.conf", 0o644),
-        ("/etc/modules-load.d/99-gaming-bbr.conf", "etc/modules-load.d/99-gaming-bbr.conf", 0o644),
-        ("/etc/security/limits.d/99-gaming.conf", "etc/security/limits.d/99-gaming.conf", 0o644),
-        ("/etc/systemd/system.conf.d/99-gaming-limits.conf", "etc/systemd/system.conf.d/99-gaming-limits.conf", 0o644),
-        ("/etc/systemd/user.conf.d/99-gaming-limits.conf", "etc/systemd/user.conf.d/99-gaming-limits.conf", 0o644),
-        ("/etc/systemd/journald.conf.d/00-journal-size.conf", "etc/systemd/journald.conf.d/00-journal-size.conf", 0o644),
-        ("/etc/makepkg.conf.d/oksavi.conf", "etc/makepkg.conf.d/oksavi.conf", 0o644),
-        ("/etc/systemd/system/oksavi-flathub.service", "etc/systemd/system/oksavi-flathub.service", 0o644),
-        ("/usr/local/bin/oksavi-power-profile", "usr/local/bin/oksavi-power-profile", 0o755),
-        ("/usr/bin/oksavi-game-launch", "usr/bin/oksavi-game-launch", 0o755),
-        ("/etc/gamemode.ini", "etc/gamemode.ini", 0o644),
-        ("/etc/systemd/zram-generator.conf", "etc/systemd/zram-generator.conf", 0o644),
-        ("/etc/ananicy.d/99-oksavi-gaming.rules", "etc/ananicy.d/99-oksavi-gaming.rules", 0o644),
-        ("/etc/udev/rules.d/60-ioschedulers.rules", "etc/udev/rules.d/60-ioschedulers.rules", 0o644),
-        ("/etc/systemd/system/user@.service.d/delegate.conf", "etc/systemd/system/user@.service.d/delegate.conf", 0o644),
-    ]
-    for src_str, rel_dst, mode in files_to_copy:
-        src = Path(src_str)
-        dst = target_root / rel_dst
-        if src.is_file():
-            try:
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst)
-                os.chmod(dst, mode)
-            except OSError:
-                pass
-
-    # Integracja z KDE Plasma tylko przy wyborze KDE. rsync kopiuje te pliki z nosnika live,
-    # wiec przy innych pulpitach sa usuwane z systemu docelowego.
-    for src_str, rel_dst, mode in KDE_ONLY_FILES:
-        dst = target_root / rel_dst
-        try:
-            if desktop_id == "kde":
-                src = Path(src_str)
-                if src.is_file():
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(src, dst)
-                    os.chmod(dst, mode)
-            elif dst.exists() or dst.is_symlink():
-                dst.unlink()
-        except OSError:
-            pass
-
-    systemd_dir = target_root / "etc" / "systemd" / "system"
-    wants_dir = systemd_dir / "multi-user.target.wants"
-    try:
-        systemd_dir.mkdir(parents=True, exist_ok=True)
-        wants_dir.mkdir(parents=True, exist_ok=True)
-        service_file = systemd_dir / "oksavi-bootsplash.service"
-        service_file.write_text(
-            "[Unit]\n"
-            "Description=OKsavi Linux Graphical Boot Splash\n"
-            "After=systemd-vconsole-setup.service\n"
-            "Before=getty@tty1.service display-manager.service sddm.service gdm.service lightdm.service\n\n"
-            "[Service]\n"
-            "Type=oneshot\n"
-            "ExecStart=/usr/local/bin/oksavi-bootsplash\n"
-            "StandardOutput=tty\n"
-            "TTYPath=/dev/tty1\n\n"
-            "[Install]\n"
-            "WantedBy=multi-user.target\n",
-            encoding="utf-8",
-        )
-        symlink_path = wants_dir / "oksavi-bootsplash.service"
-        if not symlink_path.exists() and not symlink_path.is_symlink():
-            os.symlink("/etc/systemd/system/oksavi-bootsplash.service", symlink_path)
-
-        rfkill_service = systemd_dir / "oksavi-rfkill-unblock.service"
-        rfkill_service.write_text(
-            "[Unit]\n"
-            "Description=OKsavi Linux Radio Unblock (Wi-Fi & Bluetooth)\n"
-            "DefaultDependencies=no\n"
-            "After=systemd-udevd.service\n"
-            "Before=network-pre.target iwd.service NetworkManager.service wpa_supplicant.service\n"
-            "Wants=network-pre.target\n\n"
-            "[Service]\n"
-            "Type=oneshot\n"
-            "ExecStart=/usr/bin/rfkill unblock all\n"
-            "RemainAfterExit=yes\n\n"
-            "[Install]\n"
-            "WantedBy=multi-user.target\n",
-            encoding="utf-8",
-        )
-        rfkill_link = wants_dir / "oksavi-rfkill-unblock.service"
-        if not rfkill_link.exists() and not rfkill_link.is_symlink():
-            os.symlink("/etc/systemd/system/oksavi-rfkill-unblock.service", rfkill_link)
-    except OSError:
-        pass
-
+def copy_network_profiles(target_root):
+    """Sieci zapisane na plycie (Wi-Fi). Pliki systemu OKsavi sa w pakietach - nic wiecej nie kopiujemy."""
     live_iwd_dir = Path("/var/lib/iwd")
     target_iwd_dir = target_root / "var" / "lib" / "iwd"
     if live_iwd_dir.is_dir():
@@ -1584,19 +1421,22 @@ def enable_firewall(target_root):
 
 
 def configure_oksavi_repo(target_root):
-    """Repozytorium pacmana z narzedziami Oksavi (GitHub Releases). Tylko gdy obraz ma klucz publiczny
-    i prawdziwy adres - inaczej "pacman -Syu" konczylby sie bledem na kazdym komputerze."""
-    setup = Path("/usr/local/share/oksavi/setup-oksavi.py").read_text(encoding="utf-8")
+    """Repozytorium OKsavi w /etc/pacman.conf. Bez klucza (pusty oksavi-keyring) sekcja jest
+    zakomentowana - wlaczona bez klucza zatrzymalaby kazde "pacman -Syu"."""
+    setup = Path("/usr/lib/oksavi/setup-oksavi.py").read_text(encoding="utf-8")
     url = re.search(r'^REPO_URL = "([^"]+)"', setup, flags=re.MULTILINE).group(1)
-    if "UZUPELNIJ" in url or not (target_root / "usr/share/pacman/keyrings/oksavi.gpg").is_file():
-        return
-    run_critical(["arch-chroot", str(target_root), "pacman-key", "--populate", "oksavi"], "dodanie klucza repozytorium Oksavi",
-                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    has_key = (target_root / "usr/share/pacman/keyrings/oksavi.gpg").is_file()
+    if has_key:
+        run_critical(["arch-chroot", str(target_root), "pacman-key", "--populate", "oksavi"],
+                     "dodanie klucza repozytorium OKsavi", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     conf = target_root / "etc" / "pacman.conf"
     text = conf.read_text(encoding="utf-8")
-    if "[oksavi]" not in text:
-        conf.write_text(text.rstrip() + "\n\n[oksavi]\nSigLevel = Required DatabaseRequired\n"
-                        f"Server = {url}/releases/download/repo\n", encoding="utf-8")
+    if "[oksavi]" in text:
+        return
+    off = "" if has_key else "#"
+    note = "# Repozytorium OKsavi." + ("" if has_key else " Wlaczenie: sudo oksavi-repo klucz oksavi.asc")
+    conf.write_text(text.rstrip() + f"\n\n{note}\n{off}[oksavi]\n{off}SigLevel = Required DatabaseRequired\n"
+                    f"{off}Server = {url}/releases/download/repo\n", encoding="utf-8")
 
 
 def restore_default_faillock(target_root):
@@ -1734,7 +1574,7 @@ def run_installation_steps(state, cfg, creds, disk_path, target_root):
 
     print(f"\n  {G_BRIGHT}==> [Krok 5 z 6] Tworzenie Twojego konta '{username}' i ekranu logowania...{RESET}", flush=True)
     desktop_id = state.get("desktop", "kde")
-    copy_oksavi_target_files(target_root, desktop_id)
+    copy_network_profiles(target_root)
     run_critical(["arch-chroot", str(target_root), "useradd", "-m", "-G", "wheel", "-s", "/bin/bash", username],
                  f"tworzenie konta uzytkownika '{username}' (useradd)")
     for extra_grp in ("audio", "video", "input", "storage", "gamemode", "rfkill", "lp", "optical", "users"):
@@ -1794,6 +1634,7 @@ def run_installation_steps(state, cfg, creds, disk_path, target_root):
         )
 
     services = [
+        "oksavi-bootsplash.service",
         "oksavi-rfkill-unblock.service",
         "oksavi-flathub.service",
         "NetworkManager.service",
@@ -1857,7 +1698,7 @@ def run_installation_steps(state, cfg, creds, disk_path, target_root):
         )
 
     print(f"\n  {G_BRIGHT}==> [Krok 6 z 6] Instalacja menu startowego (GRUB) i finalizacja...{RESET}", flush=True)
-    setup_script = Path("/usr/local/share/oksavi/setup-oksavi.py")
+    setup_script = Path("/usr/lib/oksavi/setup-oksavi.py")
     if setup_script.is_file():
         run_optional([sys.executable, str(setup_script), "--root", str(target_root)], "branding OKsavi (setup-oksavi.py)")
     configure_oksavi_repo(target_root)

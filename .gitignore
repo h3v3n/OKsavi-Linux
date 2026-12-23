@@ -4,3 +4,8 @@
 /profil/apps/target/
 /profil/airootfs/usr/bin/yay
 /profil/airootfs/usr/share/pacman/keyrings/
+/narzedzia/*/contrib/src/
+/narzedzia/*/contrib/pkg/
+/narzedzia/*/target/
+*.pkg.tar.zst
+/narzedzia/yay/contrib/*.tar.gz

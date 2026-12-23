@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Aktualizacje OKsavi
+Comment=Sprawdź i zainstaluj aktualizacje systemu
+Exec=oksavi-aktualizacje
+Icon=oksavilinux
+Terminal=false
+Categories=System;Settings;PackageManager;
+Keywords=aktualizacje;update;pacman;oksavi;
+StartupWMClass=oksavi-aktualizacje

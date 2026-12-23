@@ -1,0 +1,20 @@
+# OKsavi Linux – ustawienia, motyw logowania, grafiki i skrypty systemowe
+pkgname=oksavi-settings
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='OKsavi Linux: ustawienia systemu, ekran logowania, grafiki i skrypty'
+arch=('any')
+license=('GPL-3.0-or-later')
+depends=('python' 'polkit' 'polkit-gnome' 'ufw' 'util-linux')
+backup=($(cd "$startdir/../pliki" && find etc -type f | sort))
+
+package() {
+  local src="$startdir/../pliki" f
+  while IFS= read -r -d '' f; do
+    install -Dm644 "$src/$f" "$pkgdir/$f"
+  done < <(cd "$src" && find . -type f ! -path '*/polkit-1/*' -printf '%P\0')
+  chmod 755 "$pkgdir"/usr/bin/* "$pkgdir"/usr/lib/oksavi/setup-oksavi.py
+  # katalog reguł polkit należy do grupy polkitd (102), jak w pakiecie polkit
+  install -d -o root -g 102 -m 750 "$pkgdir/usr/share/polkit-1/rules.d"
+  install -m644 "$src"/usr/share/polkit-1/rules.d/*.rules "$pkgdir/usr/share/polkit-1/rules.d/"
+}

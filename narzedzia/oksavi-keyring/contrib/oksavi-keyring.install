@@ -1,0 +1,5 @@
+post_install() {
+  [[ -f usr/share/pacman/keyrings/oksavi.gpg ]] && pacman-key -l >/dev/null 2>&1 && pacman-key --populate oksavi
+  return 0
+}
+post_upgrade() { post_install; }

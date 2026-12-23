@@ -1,0 +1,13 @@
+# yay z oficjalnego wydania (przypięta wersja i suma), żeby nie leżał w systemie luzem
+pkgname=yay
+pkgver=13.1.0
+pkgrel=1
+pkgdesc='Pomocnik AUR (binarka z wydania Jguer/yay)'
+arch=('x86_64')
+url='https://github.com/Jguer/yay'
+license=('GPL-3.0-or-later')
+depends=('pacman>=7' 'git')
+options=('!strip' '!debug')
+source=("$url/releases/download/v$pkgver/yay_${pkgver}_x86_64.tar.gz")
+sha256sums=('18acab0ff3aa3927eba21cd774bac52cfd6dd366dc68b0d1a12b10120190cd3c')
+package() { install -Dm755 "$srcdir/yay_${pkgver}_x86_64/yay" "$pkgdir/usr/bin/yay"; }

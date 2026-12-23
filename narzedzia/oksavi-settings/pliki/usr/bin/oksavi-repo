@@ -1,0 +1,15 @@
+#!/bin/sh
+# Repozytorium OKsavi: dodaje klucz publiczny i włącza sekcję [oksavi] w /etc/pacman.conf.
+#   sudo oksavi-repo klucz oksavi.asc
+set -eu
+[ "${1:-}" = klucz ] && [ -f "${2:-}" ] || { echo "Użycie: sudo oksavi-repo klucz plik_klucza_publicznego.asc" >&2; exit 2; }
+[ "$(id -u)" = 0 ] || { echo "Uruchom przez sudo." >&2; exit 1; }
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+fpr=$(gpg --homedir "$tmp" --show-keys --with-colons "$2" | awk -F: '$1=="fpr"{print $10; exit}')
+[ -n "$fpr" ] || { echo "To nie jest klucz publiczny." >&2; exit 1; }
+echo "Odcisk klucza: $fpr"
+pacman-key --add "$2"
+pacman-key --lsign-key "$fpr"
+grep -q '^#\[oksavi\]' /etc/pacman.conf && sed -i '/^#\[oksavi\]/,/^#Server/s/^#//' /etc/pacman.conf
+grep -q '^\[oksavi\]' /etc/pacman.conf || { echo "Brak sekcji [oksavi] w /etc/pacman.conf." >&2; exit 1; }
+echo "Repozytorium OKsavi włączone."

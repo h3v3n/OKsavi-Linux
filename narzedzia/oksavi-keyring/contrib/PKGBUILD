@@ -1,0 +1,19 @@
+# Miejsce na klucz repozytorium OKsavi. Klucz publiczny: klucze/oksavi.asc w katalogu repozytorium.
+# Bez klucza pakiet jest pusty (wersja 0); po dodaniu klucza zbuduj ponownie (wersja 1).
+_klucz="${OKSAVI_KLUCZ:-$startdir/../../../klucze/oksavi.asc}"
+pkgname=oksavi-keyring
+pkgver=$([[ -f $_klucz ]] && echo 1 || echo 0)
+pkgrel=1
+pkgdesc='Klucz repozytorium pacmana OKsavi'
+arch=('any')
+license=('GPL-3.0-or-later')
+install=oksavi-keyring.install
+package() {
+  install -d "$pkgdir/usr/share/pacman/keyrings"
+  [[ -f $_klucz ]] || return 0
+  local fpr
+  fpr=$(gpg --homedir "$srcdir" --show-keys --with-colons "$_klucz" | awk -F: '$1=="fpr"{print $10; exit}')
+  [[ -n $fpr ]] || { error "To nie jest klucz publiczny: $_klucz"; return 1; }
+  install -m644 "$_klucz" "$pkgdir/usr/share/pacman/keyrings/oksavi.gpg"
+  echo "$fpr:4:" > "$pkgdir/usr/share/pacman/keyrings/oksavi-trusted"
+}

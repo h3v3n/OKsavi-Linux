@@ -1,0 +1,21 @@
+# OKsavi Linux – powitanie i instalator przeglądarek
+pkgname=oksavi-apps
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='OKsavi Linux: powitanie i instalator przeglądarek'
+arch=('x86_64')
+license=('GPL-3.0-or-later')
+depends=('gcc-libs' 'glibc' 'libglvnd' 'libxkbcommon' 'wayland' 'dbus' 'bash')
+makedepends=('cargo')
+options=('!lto')
+
+_src() { cd "$startdir/.."; }
+prepare() { _src; cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"; }
+build() { _src; CARGO_TARGET_DIR=target cargo build --frozen --release; }
+package() {
+  _src
+  install -Dm755 -t "$pkgdir/usr/bin" target/release/oksavi-welcome target/release/oksavi-browser-installer
+  local f
+  while IFS= read -r -d '' f; do install -Dm644 "pliki/$f" "$pkgdir/$f"; done < <(cd pliki && find . -type f -printf '%P\0')
+  chmod 755 "$pkgdir/usr/bin/oksavi-plasma-pin"
+}

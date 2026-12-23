@@ -1,6 +1,6 @@
 export PATH="/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
 alias oksavi-install='/usr/local/bin/oksavi-install'
-alias oksavi-wifi='/usr/local/bin/oksavi-wifi'
+alias oksavi-wifi='/usr/bin/oksavi-wifi'
 
 dmesg -D &> /dev/null || true
 loadkeys pl &> /dev/null || true
@@ -8,8 +8,8 @@ setfont lat2-16 &> /dev/null || true
 rfkill unblock all &> /dev/null || true
 
 if [[ "$(tty 2>/dev/null || true)" == "/dev/tty1" ]]; then
-    if [[ -x /usr/local/bin/oksavi-bootsplash ]]; then
-        /usr/local/bin/oksavi-bootsplash
+    if [[ -x /usr/bin/oksavi-bootsplash ]]; then
+        /usr/bin/oksavi-bootsplash
     fi
     clear
     G_COLOR="$(tput bold 2>/dev/null; tput setaf 2 2>/dev/null)"

@@ -1,0 +1,30 @@
+/* OKsavi Linux / OKay DE - zawezone uprawnienia Polkit dla grupy wheel.
+ * Bez hasla: wylaczanie/restart/uspienie, profile zasilania i NetworkManager,
+ * wylacznie dla lokalnej i aktywnej sesji. Pozostale akcje wymagaja hasla.
+ */
+polkit.addRule(function(action, subject) {
+    if (!subject.isInGroup("wheel") || !subject.local || !subject.active) {
+        return polkit.Result.NOT_HANDLED;
+    }
+    var allowed = [
+        "org.freedesktop.login1.power-off",
+        "org.freedesktop.login1.power-off-multiple-sessions",
+        "org.freedesktop.login1.reboot",
+        "org.freedesktop.login1.reboot-multiple-sessions",
+        "org.freedesktop.login1.suspend",
+        "org.freedesktop.login1.suspend-multiple-sessions",
+        "org.freedesktop.login1.hibernate",
+        "org.freedesktop.login1.hibernate-multiple-sessions",
+        "net.hadess.PowerProfiles.switch-profile",
+        "net.hadess.PowerProfiles.hold-profile",
+        "org.freedesktop.UPower.PowerProfiles.switch-profile",
+        "org.freedesktop.UPower.PowerProfiles.hold-profile"
+    ];
+    if (allowed.indexOf(action.id) >= 0) {
+        return polkit.Result.YES;
+    }
+    if (action.id.indexOf("org.freedesktop.NetworkManager.") === 0) {
+        return polkit.Result.YES;
+    }
+    return polkit.Result.NOT_HANDLED;
+});

@@ -1,0 +1,2 @@
+# Pakiety repozytorium OKsavi (każdy: narzedzia/NAZWA/contrib/PKGBUILD).
+PAKIETY=(poligraf adopcja dubler intencje oksavi-aktualizacje oksavi-apps oksavi-settings oksavi-keyring yay)

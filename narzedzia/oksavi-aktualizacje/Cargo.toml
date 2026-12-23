@@ -1,0 +1,23 @@
+[package]
+name = "oksavi-aktualizacje"
+version = "0.1.0"
+edition = "2021"
+description = "Aktualizacje OKsavi: cała aktualizacja systemu w jednym oknie"
+license = "GPL-3.0-or-later"
+
+[[bin]]
+name = "oksavi-aktualizacje"
+path = "src/main.rs"
+
+# Jedyny program uruchamiany przez pkexec (jako root).
+[[bin]]
+name = "aktualizacje-root"
+path = "src/root.rs"
+
+[dependencies]
+eframe = "0.29"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

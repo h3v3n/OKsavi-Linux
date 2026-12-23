@@ -1,1 +1,1 @@
-/etc/systemd/system/oksavi-rfkill-unblock.service
+/usr/lib/systemd/system/oksavi-rfkill-unblock.service

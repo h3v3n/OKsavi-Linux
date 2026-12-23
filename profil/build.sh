@@ -10,75 +10,9 @@ fi
 PROFILE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK_DIR="${PROFILE_DIR}/work"
 OUT_DIR="${PROFILE_DIR}/out"
-APPS_DIR="${PROFILE_DIR}/apps"
-BIN_DIR="${PROFILE_DIR}/airootfs/usr/local/bin"
 
-run_as_builder() {
-    local cmd="export PATH=\"\$HOME/.cargo/bin:\$PATH\"; $1"
-    if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
-        sudo -u "${SUDO_USER}" -H bash -lc "${cmd}"
-    else
-        bash -lc "${cmd}"
-    fi
-}
-
-echo "==> Przygotowywanie aplikacji graficznych OKsavi"
-if [[ -f "${APPS_DIR}/Cargo.toml" ]]; then
-    if ! run_as_builder "command -v cargo" >/dev/null 2>&1; then
-        echo "==> Instalowanie pakietu rust (jesli dostepny)"
-        pacman -S --needed --noconfirm rust || true
-    fi
-    if run_as_builder "command -v cargo" >/dev/null 2>&1; then
-        echo "==> Kompilowanie aplikacji Rust"
-        if ! run_as_builder "cargo build --release --manifest-path '${APPS_DIR}/Cargo.toml'"; then
-            echo "Blad: Nie udalo sie skompilowac aplikacji Rust (oksavi-browser-installer / oksavi-welcome)." >&2
-            exit 1
-        fi
-        install -Dm755 "${APPS_DIR}/target/release/oksavi-browser-installer" "${BIN_DIR}/oksavi-browser-installer"
-        install -Dm755 "${APPS_DIR}/target/release/oksavi-welcome" "${BIN_DIR}/oksavi-welcome"
-    else
-        echo "Blad: Brak narzedzia cargo na hoscie budujacym - nie mozna skompilowac oksavi-browser-installer." >&2
-        exit 1
-    fi
-fi
-
-echo "==> Przygotowywanie pakietu binarnego yay dla AUR"
-# Przypieta wersja yay. Przy zmianie wersji zaktualizuj OBIE sumy:
-#  - YAY_TARBALL_SHA256: suma archiwum (zgodna z "digest" na stronie wydania GitHub),
-#  - YAY_BINARY_SHA256:  suma rozpakowanej binarki (pozwala pominac pobieranie, gdy jest juz poprawna).
-YAY_VERSION="13.1.0"
-YAY_URL="https://github.com/Jguer/yay/releases/download/v${YAY_VERSION}/yay_${YAY_VERSION}_x86_64.tar.gz"
-YAY_TARBALL_SHA256="18acab0ff3aa3927eba21cd774bac52cfd6dd366dc68b0d1a12b10120190cd3c"
-YAY_BINARY_SHA256="1364cf692b2596c7c2d898c8fda32c07de7e7e6dec89e79212a1ba907655cc28"
-YAY_DST="${PROFILE_DIR}/airootfs/usr/bin/yay"
-
-if [[ -f "${YAY_DST}" ]] && [[ "$(sha256sum "${YAY_DST}" | cut -d' ' -f1)" == "${YAY_BINARY_SHA256}" ]]; then
-    echo "==> yay ${YAY_VERSION} jest juz obecny i ma poprawna sume SHA256."
-else
-    YAY_TMP="$(mktemp -d)"
-    if ! curl -fsSL --retry 3 "${YAY_URL}" -o "${YAY_TMP}/yay.tar.gz"; then
-        rm -rf "${YAY_TMP}"
-        echo "Blad: Nie udalo sie pobrac yay ${YAY_VERSION} z ${YAY_URL}." >&2
-        exit 1
-    fi
-    if ! printf '%s  %s\n' "${YAY_TARBALL_SHA256}" "${YAY_TMP}/yay.tar.gz" | sha256sum -c --quiet -; then
-        rm -rf "${YAY_TMP}"
-        echo "Blad: Suma SHA256 archiwum yay nie zgadza sie z oczekiwana - przerwano." >&2
-        exit 1
-    fi
-    tar -xzf "${YAY_TMP}/yay.tar.gz" -C "${YAY_TMP}"
-    YAY_BIN="$(find "${YAY_TMP}" -type f -name yay -perm -111 | head -n1)"
-    if [[ -z "${YAY_BIN}" ]] || [[ "$(sha256sum "${YAY_BIN}" | cut -d' ' -f1)" != "${YAY_BINARY_SHA256}" ]]; then
-        rm -rf "${YAY_TMP}"
-        echo "Blad: Binarka yay w archiwum nie istnieje lub ma nieprawidlowa sume SHA256." >&2
-        exit 1
-    fi
-    install -Dm755 "${YAY_BIN}" "${YAY_DST}"
-    rm -rf "${YAY_TMP}"
-    echo "==> yay ${YAY_VERSION} pobrany i zweryfikowany (SHA256)."
-fi
-
-# Probne ISO: OKay DE nie jest dolaczone (sekcja pobierania i kompilacji usunieta, jest w pierwszym commicie).
+# Wszystkie pliki OKsavi (aplikacje, ustawienia, yay, klucz repozytorium) sa w pakietach z ../repo
+# (tools/paczki.sh). Profil ma tylko to, co nalezy do plyty startowej.
 
 echo "==> Czyszczenie ewentualnych artefaktow OKay DE z katalogu airootfs (ochrona przed konfliktami pacstrap)"
 rm -rf "${PROFILE_DIR}/airootfs/etc/xdg/labwc" \
@@ -119,21 +53,6 @@ rm -rf "${PROFILE_DIR}/airootfs/etc/xdg/labwc" \
        "${PROFILE_DIR}/airootfs/usr/local/bin/okay-session" \
        "${PROFILE_DIR}/airootfs/usr/share/wayland-sessions/okay-de.desktop"
 
-echo "==> Repozytorium Oksavi dla zainstalowanego systemu"
-KEY_FILE="$(dirname "${PROFILE_DIR}")/klucze/oksavi.asc"
-KEYRING_DIR="${PROFILE_DIR}/airootfs/usr/share/pacman/keyrings"
-rm -f "${KEYRING_DIR}"/oksavi.gpg "${KEYRING_DIR}"/oksavi-trusted
-if [[ -f "${KEY_FILE}" ]] && ! grep -q '^REPO_URL = .*UZUPELNIJ' "${PROFILE_DIR}/airootfs/usr/local/share/oksavi/setup-oksavi.py"; then
-    FPR="$(gpg --show-keys --with-colons "${KEY_FILE}" | awk -F: '$1 == "fpr" { print $10; exit }')"
-    [[ -n "${FPR}" ]] || { echo "Blad: ${KEY_FILE} nie jest kluczem publicznym." >&2; exit 1; }
-    mkdir -p "${KEYRING_DIR}"
-    cp "${KEY_FILE}" "${KEYRING_DIR}/oksavi.gpg"
-    echo "${FPR}:4:" > "${KEYRING_DIR}/oksavi-trusted"
-    echo "==> Klucz repozytorium: ${FPR}"
-else
-    echo "==> UWAGA: brak klucze/oksavi.asc lub adresu REPO_URL - obraz bez repozytorium Oksavi."
-fi
-
 echo "==> Kontrola dowiazan symbolicznych w airootfs"
 # Profil musi zawierac prawdziwe symlinki (usługi, maski /dev/null, localtime, resolv.conf).
 # Kopiowanie przez zip/Windows/exFAT zamienia je w zwykle pliki - wtedy przerywamy build.
@@ -171,7 +90,7 @@ rm -rf "${WORK_DIR}"
 mkdir -p "${OUT_DIR}"
 
 echo "==> Budowanie obrazu ISO OKsavi Linux do katalogu: ${OUT_DIR}"
-echo "==> Lokalne repo pacmana z narzedziami Oksavi (poligraf, adopcja, dubler, intencje)"
+echo "==> Lokalne repo pacmana z pakietami OKsavi"
 LOCAL_REPO="$(dirname "${PROFILE_DIR}")/repo"
 rm -f "${LOCAL_REPO}"/oksavi.{db,files}*
 repo-add -q "${LOCAL_REPO}/oksavi.db.tar.gz" "${LOCAL_REPO}"/*.pkg.tar.zst
