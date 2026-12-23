@@ -9,31 +9,37 @@ Dystrybucja oparta na Arch Linux: jądro linux-lts, Btrfs z migawkami, KDE Plasm
 
 ## Co jest w repozytorium
 
-* `profil/` – profil archiso (na bazie `releng`) z instalatorem `oksavi-install`,
-* `narzedzia/` – źródła Poligrafu, Adopcji, Dublera i Intencji,
-* `tools/paczki.sh` – buduje z nich paczki do `repo/` (bez roota),
-* `tools/repo.sh` – buduje i podpisuje repozytorium pacmana z narzędziami.
+* `profil/` – profil archiso (na bazie `releng`) z instalatorem `oksavi-install`; tylko płyta startowa,
+* `narzedzia/` – źródła wszystkich pakietów OKsavi: Poligraf, Adopcja, Dubler, Intencje,
+  Aktualizacje OKsavi, `oksavi-apps` (powitanie, instalator przeglądarek), `oksavi-settings`
+  (ustawienia, motyw, grafiki, skrypty), `oksavi-keyring` (miejsce na klucz repozytorium) i `yay`,
+* `tools/pakiety` – lista pakietów, `tools/paczki.sh` – buduje je do `repo/`,
+* `tools/repo.sh` – buduje i podpisuje repozytorium pacmana.
 
 ## Budowanie ISO
 
-Potrzebny jest Arch Linux (najlepiej maszyna wirtualna) z pakietami `archiso` i `rust`.
-Najpierw paczki narzędzi (jako zwykły użytkownik), potem obraz (`build.sh` wymaga roota).
+Potrzebny jest Arch Linux (najlepiej maszyna wirtualna) z pakietami `archiso`, `base-devel` i `rust`.
 
-    tools/paczki.sh
+    tools/paczki.sh                  # jako zwykły użytkownik; wypisze brakujące zależności
     cd profil && sudo ./build.sh
 
 Instalator potrzebuje internetu, żeby pobrać pulpit.
 
-## Repozytorium pacmana
+## Repozytorium pacmana i klucz
 
-Adres projektu jest w `REPO_URL` w `profil/airootfs/usr/local/share/oksavi/setup-oksavi.py`.
-ISO dostaje repozytorium pacmana tylko wtedy, gdy istnieje `klucze/oksavi.asc` (klucz publiczny).
+Adres projektu jest w `REPO_URL` w `narzedzia/oksavi-settings/pliki/usr/lib/oksavi/setup-oksavi.py`.
 
-    tools/repo.sh ODCISK_KLUCZA
-    gh release create repo --repo h3v3n/OKsavi-Linux --title "Repozytorium pacmana" --notes "Pliki dla pacmana"
-    gh release upload repo out/repo/* --repo h3v3n/OKsavi-Linux --clobber
+1. `tools/repo.sh ODCISK_KLUCZA` – zapisuje `klucze/oksavi.asc` (klucz publiczny), buduje i podpisuje pakiety.
+2. Publikacja plików z `out/repo/`:
 
-Pliki muszą być opublikowane przed wydaniem ISO z kluczem, inaczej `pacman -Syu` kończy się błędem.
+       gh release create repo --repo h3v3n/OKsavi-Linux --title "Repozytorium pacmana" --notes "Pliki dla pacmana"
+       gh release upload repo out/repo/* --repo h3v3n/OKsavi-Linux --clobber
+
+3. Dopiero potem zbuduj ISO. Z `klucze/oksavi.asc` system po instalacji ma repozytorium włączone;
+   bez klucza sekcja `[oksavi]` w `/etc/pacman.conf` jest zakomentowana
+   (włącza ją `sudo oksavi-repo klucz oksavi.asc`).
+
+Nowa wersja pakietu: podbij `pkgrel` lub `pkgver` w jego `contrib/PKGBUILD`, powtórz kroki 1 i 2.
 Klucza prywatnego nigdy nie dodawaj do repozytorium.
 
 ## Licencja
