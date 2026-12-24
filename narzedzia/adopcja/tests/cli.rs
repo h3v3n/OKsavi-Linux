@@ -679,3 +679,80 @@ fn list_forgets_packages_removed_with_pacman() {
     let o = s.run(&["list"]);
     assert!(!out(&o).contains("pacman -R foo"), "{}", out(&o));
 }
+
+/// Skrypt instalacyjny, który dopisuje do istniejących plików, zastępuje jeden
+/// (jak `sed -i`), przenosi drugi na bok i zmienia prawa pustego katalogu.
+const TOUCHES_OLD: &str = r#"
+set -e
+echo dopisek >> "$R/opt/ustawienia.conf"
+echo nowe > "$R/opt/podmieniany.tmp-x" && mv "$R/opt/podmieniany.tmp-x" "$R/opt/podmieniany.conf"
+mv "$R/opt/przenoszony.conf" "$R/opt/przenoszony.conf.orig"
+chmod 700 "$R/opt/pusty"
+echo program > "$R/usr/local/bin/nowy"
+"#;
+
+fn old_files(s: &Sys) {
+    for f in ["ustawienia.conf", "podmieniany.conf", "przenoszony.conf"] {
+        fs::write(s.root().join("opt").join(f), "moje\n").unwrap();
+    }
+    fs::create_dir(s.root().join("opt/pusty")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+}
+
+#[test]
+fn files_that_existed_before_run_are_not_packaged() {
+    let s = Sys::new();
+    old_files(&s);
+    let o = s.install(&["--yes", "--name", "demo"], TOUCHES_OLD);
+    assert_ok(&o);
+    assert_eq!(
+        files_of(&s.state("adopted.json")[0]),
+        ["/usr/local/bin/nowy"],
+        "{}",
+        out(&o)
+    );
+    assert!(out(&o).contains("/opt/ustawienia.conf"), "{}", out(&o));
+}
+
+#[test]
+fn only_old_files_changed_means_no_candidate() {
+    let s = Sys::new();
+    old_files(&s);
+    let o = s.install(&["--yes"], "echo x >> \"$R/opt/ustawienia.conf\"");
+    assert_ok(&o);
+    assert!(s.state("pending.json").is_null(), "{}", out(&o));
+    assert!(s.pacman_log().is_empty());
+}
+
+/// To samo z prawdziwym `pacman -R`: stare pliki muszą przetrwać.
+#[test]
+fn real_pacman_remove_keeps_files_that_existed_before() {
+    let Some(s) = real_pacman_sys() else {
+        eprintln!("pomijam: brak pacman/fakeroot/bsdtar");
+        return;
+    };
+    old_files(&s);
+    let o = s.install(&["--yes", "--name", "demo2"], TOUCHES_OLD);
+    assert_ok(&o);
+    let t = s.dir.path().display().to_string();
+    let rm = Command::new(s.dir.path().join("bin/pacman"))
+        .arg("--root")
+        .arg(s.root())
+        .args(["--dbpath", &format!("{t}/root/var/lib/pacman")])
+        .args(["-R", "--noconfirm", "demo2"])
+        .output()
+        .unwrap();
+    assert_ok(&rm);
+    for f in [
+        "ustawienia.conf",
+        "podmieniany.conf",
+        "przenoszony.conf.orig",
+        "pusty",
+    ] {
+        assert!(
+            s.root().join("opt").join(f).exists(),
+            "pacman -R skasował {f}"
+        );
+    }
+    assert!(!s.root().join("usr/local/bin/nowy").exists());
+}

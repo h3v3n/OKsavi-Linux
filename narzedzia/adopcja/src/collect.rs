@@ -13,7 +13,7 @@
 //!   przeglądamy katalogi, w których zapisywała, szukając świeżych pozycji
 //!   (np. gdy kolejka fanotify się przepełniła).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -33,6 +33,54 @@ use crate::state::{Candidate, Origin, Store};
 
 /// Margines czasu dla przeglądu katalogów (zegar systemu plików jest zgrubny).
 const SWEEP_MARGIN: Duration = Duration::from_secs(2);
+/// Jak często daemon zapomina o usuniętych plikach (tylko gdy nic nie jest instalowane).
+const FORGET_EVERY: Duration = Duration::from_secs(5);
+
+/// Urządzenie, i-węzeł, mtime (s, ns) i rozmiar – `mv` tego nie zmienia.
+type Identity = (u64, u64, i64, i64, u64);
+
+/// Pozycje spoza pacmana, które były w obserwowanych katalogach **przed** instalacją.
+/// Nie mogą trafić do paczki, bo `pacman -R` skasowałby je razem z nią.
+#[derive(Debug, Default)]
+pub struct Existing {
+    paths: BTreeMap<PathBuf, Identity>,
+    ids: HashSet<Identity>,
+}
+
+impl Existing {
+    pub fn scan(paths: &Paths, filter: &Filter, owned: &OwnedIndex) -> Self {
+        let mut out = Self::default();
+        for l in changed_since(paths, filter, UNIX_EPOCH) {
+            if !owned.owns(&l) {
+                out.insert(paths, l);
+            }
+        }
+        out
+    }
+
+    fn insert(&mut self, paths: &Paths, logical: PathBuf) {
+        if let Ok(md) = fs::symlink_metadata(paths.host(&logical)) {
+            let id = (md.dev(), md.ino(), md.mtime(), md.mtime_nsec(), md.len());
+            self.ids.insert(id);
+            self.paths.insert(logical, id);
+        }
+    }
+
+    /// Ta sama ścieżka (także zastąpiona nowym plikiem) albo ten sam plik pod inną nazwą.
+    pub fn contains(&self, paths: &Paths, logical: &Path) -> bool {
+        self.paths.contains_key(logical)
+            || fs::symlink_metadata(paths.host(logical)).is_ok_and(|md| {
+                let id = (md.dev(), md.ino(), md.mtime(), md.mtime_nsec(), md.len());
+                self.ids.contains(&id)
+            })
+    }
+
+    fn forget_deleted(&mut self, paths: &Paths) {
+        self.paths
+            .retain(|l, _| fs::symlink_metadata(paths.host(l)).is_ok());
+        self.ids = self.paths.values().copied().collect();
+    }
+}
 
 pub fn ctime(md: &fs::Metadata) -> SystemTime {
     UNIX_EPOCH
@@ -148,12 +196,13 @@ pub fn select(
     paths: &Paths,
     filter: &Filter,
     owned: &OwnedIndex,
+    existing: &Existing,
     seen: impl IntoIterator<Item = PathBuf>,
     fresh: std::ops::RangeInclusive<SystemTime>,
 ) -> Vec<PathBuf> {
     let mut seen: BTreeSet<PathBuf> = seen
         .into_iter()
-        .filter(|f| filter.allows(f) && !owned.owns(f))
+        .filter(|f| filter.allows(f) && !owned.owns(f) && !existing.contains(paths, f))
         .collect();
     let is_file = |f: &Path| fs::symlink_metadata(paths.host(f)).is_ok_and(|m| !m.is_dir());
     let mut out: BTreeSet<PathBuf> = seen
@@ -180,6 +229,7 @@ pub fn select(
                 && let Some(l) = paths.logical(e.path())
                 && filter.allows(&l)
                 && !owned.owns(&l)
+                && !existing.contains(paths, &l)
             {
                 seen.insert(l);
             }
@@ -233,18 +283,24 @@ pub struct Collector<'a> {
     procs: &'a dyn ProcSource,
     tracker: Tracker,
     owned: OwnedIndex,
+    existing: Existing,
+    forgot: Instant,
     stamp: Option<SystemTime>,
     store: Store,
 }
 
 impl<'a> Collector<'a> {
     pub fn new(paths: Paths, cfg: &Config, procs: &'a dyn ProcSource) -> Result<Self> {
+        let filter = Filter::new(cfg)?;
+        let owned = OwnedIndex::load(&paths)?;
         Ok(Self {
-            filter: Filter::new(cfg)?,
+            existing: Existing::scan(&paths, &filter, &owned),
+            forgot: Instant::now(),
+            filter,
             ignore: cfg.ignore_processes.clone(),
             procs,
             tracker: Tracker::new(Duration::from_secs(cfg.idle_timeout_secs)),
-            owned: OwnedIndex::load(&paths)?,
+            owned,
             stamp: pacdb::db_stamp(&paths),
             store: Store::new(paths.clone()),
             paths,
@@ -270,6 +326,8 @@ impl<'a> Collector<'a> {
         if self.procs.in_ignored_tree(pid) == Some(true)
             || procinfo::is_ignored(&chain, &self.ignore)
         {
+            // To, co zapisał pacman (i jego hooki), później nie jest nową instalacją.
+            self.existing.insert(&self.paths, logical);
             return Verdict::PacmanProcess;
         }
         self.tracker.record(
@@ -286,12 +344,22 @@ impl<'a> Collector<'a> {
 
     pub fn flush_expired(&mut self, now: Instant) -> Result<Vec<u64>> {
         let done = self.tracker.expire(now);
-        self.persist(done)
+        let ids = self.persist(done)?;
+        if now.saturating_duration_since(self.forgot) >= FORGET_EVERY && self.open_sessions() == 0 {
+            self.forget_deleted();
+            self.forgot = now;
+        }
+        Ok(ids)
     }
 
     pub fn flush_all(&mut self) -> Result<Vec<u64>> {
         let done = self.tracker.drain();
         self.persist(done)
+    }
+
+    /// Usunięty plik zainstalowany później od nowa znów jest nowy.
+    pub fn forget_deleted(&mut self) {
+        self.existing.forget_deleted(&self.paths);
     }
 
     fn persist(&mut self, sessions: Vec<Session>) -> Result<Vec<u64>> {
@@ -304,6 +372,7 @@ impl<'a> Collector<'a> {
             self.stamp = stamp;
         }
         let mut ids = Vec::new();
+        let mut now_existing = Vec::new();
         for s in sessions {
             let dirs: BTreeSet<PathBuf> = s
                 .files
@@ -311,10 +380,13 @@ impl<'a> Collector<'a> {
                 .filter_map(|f| f.parent().map(Path::to_path_buf))
                 .collect();
             let swept = sweep(&self.paths, &self.filter, &dirs, s.started, s.ended);
+            now_existing.extend(s.files.iter().cloned());
+            now_existing.extend(swept.iter().cloned());
             let files = select(
                 &self.paths,
                 &self.filter,
                 &self.owned,
+                &self.existing,
                 s.files.iter().cloned().chain(swept),
                 s.started.checked_sub(SWEEP_MARGIN).unwrap_or(UNIX_EPOCH)..=s.ended + SWEEP_MARGIN,
             );
@@ -335,10 +407,15 @@ impl<'a> Collector<'a> {
                     pid: s.key,
                 },
             };
+            now_existing.extend(files.iter().cloned());
             ids.push(
                 self.store
                     .add(candidate(&self.paths, "daemon", origin, s.started, files))?,
             );
+        }
+        // Dopiero po wszystkich sesjach: te pliki są już „sprzed” następnej instalacji.
+        for f in now_existing {
+            self.existing.insert(&self.paths, f);
         }
         Ok(ids)
     }
@@ -535,7 +612,14 @@ mod tests {
         let owned = OwnedIndex::load(&paths).unwrap();
         let seen = changed_since(&paths, &filter, since);
         assert!(!seen.contains(&PathBuf::from("/usr/local/bin/old")));
-        let got = select(&paths, &filter, &owned, seen, since..=SystemTime::now());
+        let got = select(
+            &paths,
+            &filter,
+            &owned,
+            &Existing::default(),
+            seen,
+            since..=SystemTime::now(),
+        );
         assert_eq!(
             got,
             vec![
@@ -574,5 +658,37 @@ mod tests {
                 "/usr/local/lib/mod/a.py"
             ]
         );
+    }
+
+    #[test]
+    fn daemon_skips_files_that_existed_before() {
+        let (dir, paths, cfg) = setup();
+        let old = touch(dir.path(), "opt/app/stary.conf");
+        let p = procs();
+        let mut c = Collector::new(paths.clone(), &cfg, &p).unwrap();
+        let store = Store::new(paths.clone());
+        let session = |c: &mut Collector, rel: &[&str]| {
+            std::thread::sleep(Duration::from_millis(20));
+            let (t0, w) = (Instant::now(), SystemTime::now());
+            for r in rel {
+                c.ingest(touch(dir.path(), r), 110, t0, w);
+            }
+            c.flush_all().unwrap();
+        };
+
+        session(&mut c, &["opt/app/stary.conf", "opt/app/nowy"]);
+        assert_eq!(
+            store.pending().unwrap().candidates[0].files,
+            [PathBuf::from("/opt/app/nowy")]
+        );
+        // Zmiana pliku z poprzedniej sesji to już nie instalacja.
+        session(&mut c, &["opt/app/nowy"]);
+        assert_eq!(store.pending().unwrap().candidates.len(), 1);
+        // Usunięty i zainstalowany od nowa: znowu jest nowy.
+        fs::remove_file(dir.path().join("opt/app/nowy")).unwrap();
+        c.forget_deleted();
+        session(&mut c, &["opt/app/nowy"]);
+        assert_eq!(store.pending().unwrap().candidates.len(), 2);
+        assert!(dir.path().join(old.strip_prefix("/").unwrap()).exists());
     }
 }

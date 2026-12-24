@@ -1,7 +1,7 @@
 # Oksavi Linux – lokalny PKGBUILD (z drzewa źródeł: cd contrib && makepkg)
 pkgname=adopcja
 pkgver=0.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Oksavi: adopcja ręcznie zainstalowanych plików (make install, skrypty) jako paczek pacmana'
 arch=('x86_64')
 license=('GPL-3.0-or-later')

@@ -270,6 +270,9 @@ impl App {
     pub fn cmd_run(&self, args: &RunArgs) -> Result<u8> {
         self.require_root("run")?;
         let filter = Filter::new(&self.config)?;
+        // Przed uruchomieniem: czego dotknąć można, ale zabrać do paczki nie wolno.
+        let existing =
+            collect::Existing::scan(&self.paths, &filter, &OwnedIndex::load(&self.paths)?);
         let marker = self.paths.host(STATE_DIR).join(".run-marker");
         crate::state::atomic_write(&marker, b"", 0o600)?;
         let since = ctime(&fs::metadata(&marker)?);
@@ -284,10 +287,27 @@ impl App {
         let owned = OwnedIndex::load(&self.paths)?;
         let changed = collect::changed_since(&self.paths, &filter, since);
         let _ = fs::remove_file(&marker);
+        let old: Vec<&PathBuf> = changed
+            .iter()
+            .filter(|f| filter.accepts(f) && !owned.owns(f) && existing.contains(&self.paths, f))
+            .filter(|f| fs::symlink_metadata(self.paths.host(f)).is_ok_and(|m| !m.is_dir()))
+            .collect();
+        if !old.is_empty() {
+            println!(
+                "adopcja: te pliki istniały wcześniej i zostały zmienione – nie trafią do paczki:"
+            );
+            for f in old.iter().take(20) {
+                println!("    {}", f.display());
+            }
+            if old.len() > 20 {
+                println!("    … i {} więcej", old.len() - 20);
+            }
+        }
         let files = collect::select(
             &self.paths,
             &filter,
             &owned,
+            &existing,
             changed,
             since..=SystemTime::now() + std::time::Duration::from_secs(2),
         );
