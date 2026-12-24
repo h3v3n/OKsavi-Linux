@@ -56,7 +56,7 @@ pub fn install_script(source: &Source) -> String {
         Source::Flatpak(app_id) => format!(
             "sudo flatpak remote-add --if-not-exists flathub {FLATHUB_URL} && sudo flatpak install -y flathub {app_id}"
         ),
-        Source::Aur(pkg) => format!("yay -S --needed --noconfirm --nodiffmenu --nocleanmenu --noeditmenu {pkg}"),
+        Source::Aur(pkg) => format!("yay -S --needed --noconfirm --diffmenu=false --cleanmenu=false --editmenu=false {pkg}"),
     };
     wrap_script(&body)
 }
@@ -208,4 +208,48 @@ pub fn run_in_terminal(script: &str) -> io::Result<Child> {
             "nie znaleziono programu terminala (np. foot, ptyxis, kgx, gnome-terminal, konsole, xfce4-terminal)",
         )
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Flagi `yay` z polecenia instalacji pakietu z AUR.
+    fn yay_flags() -> Vec<String> {
+        let script = install_script(&Source::Aur("pakiet-testowy"));
+        let line = script
+            .lines()
+            .find(|l| l.starts_with("yay "))
+            .expect("brak polecenia yay w skrypcie");
+        line.split_whitespace()
+            .filter(|w| w.starts_with("--"))
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn aur_command_has_no_flags_removed_in_yay_12() {
+        for flag in yay_flags() {
+            assert!(
+                !["--nodiffmenu", "--nocleanmenu", "--noeditmenu"].contains(&flag.as_str()),
+                "yay nie zna flagi {flag}"
+            );
+        }
+    }
+
+    /// Prawdziwy `yay` musi przyjąć te flagi. Tylko wypisuje konfigurację (`-P -g`),
+    /// niczego nie instaluje. `OKSAVI_YAY=/ścieżka/yay`, domyślnie `yay` z PATH.
+    #[test]
+    fn real_yay_accepts_the_flags() {
+        let yay = env::var("OKSAVI_YAY").unwrap_or_else(|_| "yay".into());
+        let Ok(out) = Command::new(&yay).args(yay_flags()).args(["-P", "-g"]).output() else {
+            eprintln!("pomijam: brak programu yay");
+            return;
+        };
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

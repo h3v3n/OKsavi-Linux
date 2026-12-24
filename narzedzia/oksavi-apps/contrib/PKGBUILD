@@ -1,7 +1,7 @@
 # OKsavi Linux – powitanie i instalator przeglądarek
 pkgname=oksavi-apps
 pkgver=1.0.0
-pkgrel=1
+pkgrel=2
 pkgdesc='OKsavi Linux: powitanie i instalator przeglądarek'
 arch=('x86_64')
 license=('GPL-3.0-or-later')
