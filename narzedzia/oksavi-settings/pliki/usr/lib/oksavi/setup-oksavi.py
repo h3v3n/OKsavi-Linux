@@ -84,6 +84,32 @@ def kernel_tuning_params():
     return " ".join(params)
 
 
+def add_missing_kernel_params(content, params):
+    """Dopisuje do GRUB_CMDLINE_LINUX_DEFAULT tylko parametry, których nazwy tam nie ma.
+    Nic nie usuwa i nie zmienia wartości. Linii o nietypowej składni nie rusza."""
+    key = re.compile(r"^[ \t]*GRUB_CMDLINE_LINUX_DEFAULT[ \t]*=", flags=re.MULTILINE)
+    if not key.search(content):
+        if content and not content.endswith("\n"):
+            content += "\n"
+        return content + f'GRUB_CMDLINE_LINUX_DEFAULT="{params}"\n'
+
+    def extend(match):
+        value = match.group("value")
+        have = {item.split("=", 1)[0] for item in value.split()}
+        missing = [item for item in params.split() if item.split("=", 1)[0] not in have]
+        if not missing:
+            return match.group(0)
+        value = " ".join([value.rstrip(), *missing]).strip()
+        return f'{match.group("head")}{match.group("q")}{value}{match.group("q")}{match.group("tail")}'
+
+    return re.sub(
+        r"""^(?P<head>[ \t]*GRUB_CMDLINE_LINUX_DEFAULT=)(?P<q>["'])(?P<value>(?:(?!(?P=q))[^\n])*)(?P=q)(?P<tail>[ \t]*(?:#[^\n]*)?)$""",
+        extend,
+        content,
+        flags=re.MULTILINE,
+    )
+
+
 def enforce_pacman_kernel_lock_and_multilib(root_dir):
     pacman_conf = root_dir / "etc" / "pacman.conf"
     if not pacman_conf.is_file():
@@ -249,30 +275,24 @@ def apply_os_branding(root_dir):
                 flags=re.MULTILINE,
             )
             cmdline = f"quiet loglevel=3 udev.log_level=3 {kernel_tuning_params()}"
-            if re.search(r"^\s*GRUB_CMDLINE_LINUX_DEFAULT\s*=", updated, flags=re.MULTILINE):
-                updated = re.sub(
-                    r"^\s*GRUB_CMDLINE_LINUX_DEFAULT\s*=.*$",
-                    f'GRUB_CMDLINE_LINUX_DEFAULT="{cmdline}"',
-                    updated,
-                    flags=re.MULTILINE,
-                )
-            else:
-                updated += f'GRUB_CMDLINE_LINUX_DEFAULT="{cmdline}"\n'
+            updated = add_missing_kernel_params(updated, cmdline)
             if "GRUB_COLOR_NORMAL" not in updated:
                 updated += '\nGRUB_COLOR_NORMAL="light-green/black"\nGRUB_COLOR_HIGHLIGHT="black/green"\n'
             if "GRUB_BACKGROUND" not in updated and (root_dir / "usr" / "share" / "pixmaps" / "oksavi-splash.png").is_file():
                 updated += 'GRUB_BACKGROUND="/usr/share/pixmaps/oksavi-splash.png"\n'
             # /boot lezy w subwolumenie "@" - grub-btrfs ma uzyc domyslnego wykrywania partycji startowej.
             updated = re.sub(r"^\s*GRUB_BTRFS_OVERRIDE_BOOT_PARTITION_DETECTION\s*=.*\n?", "", updated, flags=re.MULTILINE)
-            if re.search(r"^\s*\x23?\s*GRUB_DISABLE_OS_PROBER\s*=", updated, flags=re.MULTILINE):
-                updated = re.sub(
-                    r"^\s*\x23?\s*GRUB_DISABLE_OS_PROBER\s*=.*$",
+            # Ustawione przez użytkownika (linia bez #) zostaje; domyślną, zakomentowaną włączamy.
+            if not re.search(r"^[ \t]*GRUB_DISABLE_OS_PROBER[ \t]*=", updated, flags=re.MULTILINE):
+                updated, found = re.subn(
+                    r"^[ \t]*\x23[ \t]*GRUB_DISABLE_OS_PROBER[ \t]*=.*$",
                     "GRUB_DISABLE_OS_PROBER=false",
                     updated,
+                    count=1,
                     flags=re.MULTILINE,
                 )
-            else:
-                updated += "GRUB_DISABLE_OS_PROBER=false\n"
+                if not found:
+                    updated += "GRUB_DISABLE_OS_PROBER=false\n"
             if updated != content:
                 default_grub.write_text(updated, encoding="utf-8")
         except OSError:
