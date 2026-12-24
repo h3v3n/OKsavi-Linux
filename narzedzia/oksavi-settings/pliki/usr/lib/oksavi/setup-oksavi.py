@@ -110,36 +110,37 @@ def add_missing_kernel_params(content, params):
     )
 
 
+def add_missing_ignored(content, packages=("linux", "linux-headers")):
+    """Dopisuje brakujące pakiety do IgnorePkg w [options] osobną linią (pacman sumuje linie).
+    Istniejących linii nie zmienia."""
+    lines = content.split("\n")
+    section, header, last, present = None, None, None, set()
+    for number, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped[1:-1]
+            if section == "options" and header is None:
+                header = number
+            continue
+        match = re.match(r"[ \t]*(\x23[ \t]*)?IgnorePkg[ \t]*=(.*)", line)
+        if section == "options" and match:
+            last = number
+            if not match.group(1):
+                present.update(match.group(2).split("#")[0].split())
+    missing = [name for name in packages if name not in present]
+    if header is None or not missing:
+        return content
+    lines.insert((header if last is None else last) + 1, "IgnorePkg   = " + " ".join(missing))
+    return "\n".join(lines)
+
+
 def enforce_pacman_kernel_lock_and_multilib(root_dir):
     pacman_conf = root_dir / "etc" / "pacman.conf"
     if not pacman_conf.is_file():
         return
     try:
         content = pacman_conf.read_text(encoding="utf-8")
-        if re.search(r"^\s*IgnorePkg\s*=.*linux", content, flags=re.MULTILINE):
-            updated = re.sub(
-                r"^\s*IgnorePkg\s*=.*$",
-                "IgnorePkg   = linux linux-headers",
-                content,
-                count=1,
-                flags=re.MULTILINE,
-            )
-        elif re.search(r"^\s*\x23\s*IgnorePkg\s*=", content, flags=re.MULTILINE):
-            updated = re.sub(
-                r"^\s*\x23\s*IgnorePkg\s*=.*$",
-                "IgnorePkg   = linux linux-headers",
-                content,
-                count=1,
-                flags=re.MULTILINE,
-            )
-        elif "[options]" in content:
-            updated = content.replace(
-                "[options]",
-                "[options]\nIgnorePkg   = linux linux-headers",
-                1,
-            )
-        else:
-            updated = content
+        updated = add_missing_ignored(content)
 
         if not re.search(r"^\s*\[multilib\]", updated, flags=re.MULTILINE):
             updated = re.sub(

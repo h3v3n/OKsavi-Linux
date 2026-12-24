@@ -76,5 +76,35 @@ class Grub(Baza):
         self.assertNotIn("GRUB_DISABLE_OS_PROBER=false", wynik)
 
 
+class IgnorePkg(Baza):
+    PLIK = "etc/pacman.conf"
+    OGON = "\n[core]\nInclude = /etc/pacman.d/mirrorlist\n\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n"
+
+    def ignorowane(self, tresc):
+        opcje = tresc.split("[core]")[0]
+        return [x for l in re.findall(r"^\s*IgnorePkg\s*=(.*)$", opcje, re.M) for x in l.split()]
+
+    def sprawdz(self, opcje, maja_byc):
+        wynik = self.aktualizacja(self.PLIK, "[options]\n" + opcje + self.OGON)
+        self.assertEqual(sorted(self.ignorowane(wynik)), sorted(maja_byc), wynik)
+        return wynik
+
+    def test_wpisy_uzytkownika_zostaja(self):
+        self.sprawdz("IgnorePkg = linux linux-headers nvidia-dkms mesa\n",
+                     ["linux", "linux-headers", "nvidia-dkms", "mesa"])
+
+    def test_brakujacy_wpis_jest_dopisany(self):
+        wynik = self.sprawdz("IgnorePkg = linux-firmware  mesa\n", ["linux-firmware", "mesa", "linux", "linux-headers"])
+        self.assertIn("IgnorePkg = linux-firmware  mesa\n", wynik)
+
+    def test_kilka_linii(self):
+        self.sprawdz("IgnorePkg = mesa\nIgnorePkg = linux linux-headers\n", ["mesa", "linux", "linux-headers"])
+
+    def test_brak_linii_i_linia_zakomentowana(self):
+        for opcje in ("", "#IgnorePkg   =\n"):
+            with self.subTest(opcje=opcje):
+                self.sprawdz(opcje, ["linux", "linux-headers"])
+
+
 if __name__ == "__main__":
     unittest.main()
