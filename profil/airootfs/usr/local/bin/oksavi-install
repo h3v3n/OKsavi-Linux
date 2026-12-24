@@ -733,13 +733,86 @@ def write_private_file(path, text):
             os.close(fd)
 
 
+# Te same reguly co useradd, ale sprawdzane PRZED czyszczeniem dysku. Tylko litery a-z (bez polskich).
+USERNAME_RE = re.compile(r"[a-z][a-z0-9_-]{0,30}")
+# Nazwy zajete przez system: czesc kont i grup powstaje dopiero z pakietami instalowanymi przed useradd.
+RESERVED_NAMES = frozenset((
+    "root", "bin", "daemon", "mail", "ftp", "http", "nobody", "dbus", "polkitd", "avahi", "colord", "cups",
+    "git", "rtkit", "usbmux", "geoclue", "flatpak", "gdm", "lightdm", "sddm", "plasmalogin", "nm-openvpn",
+    "wheel", "sudo", "users", "audio", "video", "input", "storage", "optical", "lp", "gamemode", "rfkill",
+    "network", "power", "disk", "kvm", "render", "scanner", "games", "tty", "log", "utmp", "adm", "sys",
+))
+SUPPORTED_LOCALES = ("pl_PL.UTF-8", "en_US.UTF-8")
+SUPPORTED_FILESYSTEMS = ("btrfs", "ext4")
+HOSTNAME_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+MIN_DISK_GB = 20
+
+
+def system_names():
+    """Konta i grupy plyty live - zainstalowany system jest jej kopia."""
+    names = set()
+    for path in ("/etc/passwd", "/etc/group"):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                names.update(line.split(":", 1)[0] for line in f if line.strip())
+        except OSError:
+            pass
+    return names
+
+
 def validate_username(val):
     cleaned = val.strip()
-    if not cleaned or not cleaned[0].isalpha() or not all(c.islower() or c.isdigit() or c in ("_", "-") for c in cleaned):
-        return False, "Nazwa powinna zaczynac sie od malej litery i zawierac tylko male litery lub cyfry (bez spacji)."
-    if cleaned == "root":
-        return False, "Nazwa 'root' jest zarezerwowana dla systemu. Wpisz swoje imie lub pseudonim (np. jan, anna, oksavi)."
+    if not USERNAME_RE.fullmatch(cleaned):
+        return False, ("Nazwa: male litery a-z bez polskich znakow, cyfry, '-' lub '_', bez spacji, "
+                       "zaczyna sie od litery, najwyzej 31 znakow.")
+    if cleaned in RESERVED_NAMES or cleaned in system_names():
+        return False, f"Nazwa '{cleaned}' jest zajeta przez system. Wpisz inna (np. swoje imie)."
     return True, ""
+
+
+def validate_disk(disk_path):
+    res = subprocess.run(["lsblk", "-b", "-d", "-n", "-o", "TYPE,RO,SIZE", disk_path],
+                         capture_output=True, text=True, check=False)
+    parts = res.stdout.split()
+    if res.returncode != 0 or len(parts) != 3 or parts[0] not in ("disk", "loop") or not parts[2].isdigit():
+        return [f"{disk_path} nie jest calym dyskiem, ktory mozna odczytac."]
+    errors = []
+    if parts[1] != "0":
+        errors.append(f"Dysk {disk_path} jest tylko do odczytu.")
+    if int(parts[2]) < MIN_DISK_GB * 1000**3:
+        errors.append(f"Dysk {disk_path} jest za maly (potrzeba co najmniej {MIN_DISK_GB} GB).")
+    if disk_path in get_live_media_disks():
+        errors.append(f"Dysk {disk_path} to nosnik instalacyjny.")
+    return errors
+
+
+def validate_install_data(cfg, password, disk_path):
+    """Wszystko, na czym instalacja moglaby sie wylozyc juz po wyczyszczeniu dysku. Zwraca liste bledow."""
+    errors = []
+    username = str(cfg.get("user", {}).get("username", "oksavi"))
+    ok, message = validate_username(username)
+    if not ok or username != username.strip():
+        errors.append(message or "Nazwa uzytkownika ma spacje na poczatku lub koncu.")
+    if not password:
+        errors.append("Brak hasla - utworz konto w menu instalatora.")
+    elif any(c in password for c in "\r\n\0"):
+        errors.append("Haslo zawiera niedozwolony znak (koniec linii).")
+    if not HOSTNAME_RE.fullmatch(str(cfg.get("hostname", "oksavi"))):
+        errors.append("Nazwa komputera: tylko litery a-z, cyfry i '-'.")
+    timezone = str(cfg.get("timezone", "Europe/Warsaw"))
+    if ".." in timezone or timezone.startswith("/") or not Path("/usr/share/zoneinfo", timezone).is_file():
+        errors.append(f"Nieznana strefa czasowa: {timezone}")
+    for key, default, allowed, label in (
+        ("kb_layout", "pl", KEYBOARDS, "uklad klawiatury"),
+        ("sys_locale", "pl_PL.UTF-8", SUPPORTED_LOCALES, "jezyk"),
+        ("filesystem", "btrfs", SUPPORTED_FILESYSTEMS, "system plikow"),
+        ("desktop", "kde", DESKTOP_PROFILES, "pulpit"),
+        ("nvidia", "none", NVIDIA_PROFILES, "sterownik NVIDIA"),
+    ):
+        value = cfg.get(key, default)
+        if value not in allowed:
+            errors.append(f"Nieobslugiwana wartosc ({label}): {value}")
+    return errors + validate_disk(disk_path)
 
 
 def menu_language(state):
@@ -1472,8 +1545,9 @@ def run_installation_steps(state, cfg, creds, disk_path, target_root):
     username = cfg.get("user", {}).get("username", "oksavi")
     users = creds.get("users") or []
     user_pw = (users[0].get("password") if users else "") or state["password"]
-    if not user_pw:
-        raise InstallError("brak hasla uzytkownika - utworz konto w menu instalatora")
+    errors = validate_install_data(cfg, user_pw, disk_path)
+    if errors:
+        raise InstallError("zle dane instalacji (dysk nie zostal zmieniony): " + " ".join(errors))
 
     uefi = is_uefi_system()
     efi_part, root_part = partition_paths_for_disk(disk_path, uefi)
@@ -1775,6 +1849,14 @@ def execute_oksavi_installation(state):
         return False
     if disk_path in get_live_media_disks():
         print(f"  {G_BRIGHT}[!] Dysk {disk_path} to nosnik instalacyjny OKsavi Linux - nie mozna go wymazac.{RESET}")
+        input(f"  {G_BRIGHT}-> Nacisnij [Enter], aby wrocic do menu glownego...{RESET}")
+        return False
+    users = creds.get("users") or []
+    errors = validate_install_data(cfg, (users[0].get("password") if users else "") or state["password"], disk_path)
+    if errors:
+        for error in errors:
+            print(f"  {G_BRIGHT}[!] {error}{RESET}")
+        print(f"\n  Dysk {disk_path} nie zostal zmieniony.")
         input(f"  {G_BRIGHT}-> Nacisnij [Enter], aby wrocic do menu glownego...{RESET}")
         return False
     if not confirm_disk_wipe(state, disk_path):
