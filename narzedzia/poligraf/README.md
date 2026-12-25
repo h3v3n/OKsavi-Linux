@@ -8,11 +8,17 @@ z poprzednią i zatrzymuje instalację, gdy pojawi się coś nowego.
 
 ```
 poligraf install <paczka>...   # zbuduj w piaskownicy, porównaj, zainstaluj
+poligraf install --ask <paczka>...  # sprawdź też zależności z AUR i zawsze pytaj
 poligraf check <paczka>...     # to samo bez instalacji i bez zapisu stanu
 poligraf info <paczka>...      # metadane i domeny źródeł (bez budowania)
 poligraf scan <plik.pkg.tar.zst> [--baseline <stara.pkg.tar.zst>]
 poligraf status | forget <pkgbase>
 ```
+
+`install --ask` (tak instaluje przeglądarki instalator OKsavi) najpierw pokazuje wybraną
+paczkę i jej brakujące zależności z AUR: wersję, opiekuna, źródła, zmiany w metadanych.
+Przed budowaniem pyta `Zbudować? [t/N]`, a przed każdą instalacją `Zainstalować? [t/N]`, także
+przy zielonym wyniku. Domyślna odpowiedź to „nie”; bez terminala nic się nie buduje.
 
 `scan` uruchamia tylko bramkę zachowania dla gotowego pliku paczki. Bez `--baseline`
 linią bazową jest wersja zainstalowana (lokalna baza pacmana), a jeśli jej nie ma, zgłaszane

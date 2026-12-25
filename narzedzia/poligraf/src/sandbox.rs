@@ -240,6 +240,32 @@ pub fn ensure_repo_deps(deps: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Dependencies from `deps` that are not installed (`pacman -T`).
+pub fn unsatisfied_deps(deps: &[String]) -> Result<Vec<String>> {
+    if deps.is_empty() {
+        return Ok(Vec::new());
+    }
+    let out = Command::new("pacman")
+        .args(["-T", "--"])
+        .args(deps)
+        .output()
+        .context("cannot run pacman -T")?;
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+/// Can a package from the configured repositories satisfy `dep`? Prints only, no root.
+pub fn in_repos(dep: &str) -> Result<bool> {
+    let out = Command::new("pacman")
+        .args(["-Sddp", "--noconfirm", "--print-format", "%n", "--", dep])
+        .output()
+        .context("cannot run pacman -Sp")?;
+    Ok(out.status.success())
+}
+
 /// `pacman -S` arguments for missing build dependencies. Names follow `--`: dependency
 /// strings come from the PKGBUILD, and `makedepends=('--overwrite=/*')` must stay a name.
 pub fn pacman_sync_args(missing: &[String]) -> Vec<String> {
@@ -296,7 +322,7 @@ const STAGE_ROOT: &str = "/var/cache/poligraf";
 /// Installs the scanned packages: copies them as root into a fresh root-owned directory
 /// (`/var/cache/poligraf/stage.XXXXXXXX`, mode 0700), verifies the sha256 of each copy against
 /// the scan, then `sudo pacman -U -- <copies>` and removes the directory.
-pub fn install_verified(pkgs: &[(PathBuf, String)]) -> Result<()> {
+pub fn install_verified(pkgs: &[(PathBuf, String)], as_deps: bool) -> Result<()> {
     use std::ffi::OsStr;
     let os = |s: &'static str| OsStr::new(s);
     sudo(&[
@@ -340,7 +366,9 @@ pub fn install_verified(pkgs: &[(PathBuf, String)]) -> Result<()> {
         };
         let staged = stage_and_verify(pkgs, &stage, copy, hash)?;
         let status = Command::new("sudo")
-            .args(["pacman", "-U", "--"])
+            .args(["pacman", "-U"])
+            .args(as_deps.then_some("--asdeps"))
+            .arg("--")
             .args(&staged)
             .status()
             .context("cannot run sudo pacman -U")?;

@@ -1,7 +1,7 @@
 # Oksavi Linux – lokalny PKGBUILD (z drzewa źródeł: cd contrib && makepkg)
 pkgname=poligraf
 pkgver=0.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Oksavi: buduje paczki z AUR bez sieci i pokazuje, co nowego robi ich instalacja'
 arch=('x86_64')
 license=('GPL-3.0-or-later')

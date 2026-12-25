@@ -56,9 +56,11 @@ pub fn install_script(source: &Source) -> String {
         Source::Flatpak(app_id) => format!(
             "sudo flatpak remote-add --if-not-exists flathub {FLATHUB_URL} && sudo flatpak install -y flathub {app_id}"
         ),
-        Source::Aur(pkg) => format!("yay -S --needed --noconfirm --diffmenu=false --cleanmenu=false --editmenu=false {pkg}"),
+        // Poligraf pokazuje raport i pyta (domyślnie "nie"). Nigdy nie dodawać tu --noconfirm.
+        Source::Aur(pkg) => format!("poligraf install --ask {pkg}"),
     };
-    wrap_script(&body)
+    // Kod 1 poligrafa to odmowa użytkownika, błędy mają kod 2.
+    wrap_script(&body, matches!(source, Source::Aur(_)))
 }
 
 pub fn remove_script(source: &Source) -> String {
@@ -66,10 +68,16 @@ pub fn remove_script(source: &Source) -> String {
         Source::Repo(pkg) | Source::Aur(pkg) => format!("sudo pacman -Rns --noconfirm {pkg}"),
         Source::Flatpak(app_id) => format!("sudo flatpak uninstall -y {app_id}"),
     };
-    wrap_script(&body)
+    wrap_script(&body, false)
 }
 
-fn wrap_script(body: &str) -> String {
+fn wrap_script(body: &str, one_means_declined: bool) -> String {
+    let declined = if one_means_declined {
+        "elif [ $code -eq 1 ]; then\n\
+             echo 'Nie zainstalowano przeglądarki.'\n"
+    } else {
+        ""
+    };
     format!(
         "#!/usr/bin/env bash\n\
          trap 'rm -f -- \"${{0}}\" 2>/dev/null || true' EXIT INT TERM HUP\n\
@@ -83,6 +91,7 @@ fn wrap_script(body: &str) -> String {
          echo\n\
          if [ $code -eq 0 ]; then\n\
              echo 'Gotowe! Możesz zamknąć to okno.'\n\
+         {declined}\
          else\n\
              echo \"Coś poszło nie tak (kod błędu: $code).\"\n\
          fi\n\
@@ -214,42 +223,52 @@ pub fn run_in_terminal(script: &str) -> io::Result<Child> {
 mod tests {
     use super::*;
 
-    /// Flagi `yay` z polecenia instalacji pakietu z AUR.
-    fn yay_flags() -> Vec<String> {
-        let script = install_script(&Source::Aur("pakiet-testowy"));
-        let line = script
-            .lines()
-            .find(|l| l.starts_with("yay "))
-            .expect("brak polecenia yay w skrypcie");
-        line.split_whitespace()
-            .filter(|w| w.starts_with("--"))
-            .map(str::to_string)
-            .collect()
-    }
-
-    #[test]
-    fn aur_command_has_no_flags_removed_in_yay_12() {
-        for flag in yay_flags() {
-            assert!(
-                !["--nodiffmenu", "--nocleanmenu", "--noeditmenu"].contains(&flag.as_str()),
-                "yay nie zna flagi {flag}"
-            );
+    /// Uruchamia skrypt instalacji z udawanym `poligraf`, `yay` i `sudo` w PATH.
+    fn run_aur_script(poligraf_exit: i32) -> (String, String) {
+        let dir = env::temp_dir().join(format!(
+            "oksavi-bi-test-{}-{poligraf_exit}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        for (name, code) in [("poligraf", poligraf_exit), ("yay", 0), ("sudo", 0)] {
+            let path = dir.join(name);
+            fs::write(
+                &path,
+                format!("#!/bin/sh\necho \"{name} $*\" >> \"{}/log\"\nexit {code}\n", dir.display()),
+            )
+            .unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         }
+        let script = dir.join("skrypt.sh");
+        fs::write(&script, install_script(&Source::Aur("pakiet-testowy"))).unwrap();
+        let out = Command::new("bash")
+            .arg(&script)
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let log = fs::read_to_string(dir.join("log")).unwrap_or_default();
+        fs::remove_dir_all(&dir).unwrap();
+        (log, String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
-    /// Prawdziwy `yay` musi przyjąć te flagi. Tylko wypisuje konfigurację (`-P -g`),
-    /// niczego nie instaluje. `OKSAVI_YAY=/ścieżka/yay`, domyślnie `yay` z PATH.
     #[test]
-    fn real_yay_accepts_the_flags() {
-        let yay = env::var("OKSAVI_YAY").unwrap_or_else(|_| "yay".into());
-        let Ok(out) = Command::new(&yay).args(yay_flags()).args(["-P", "-g"]).output() else {
-            eprintln!("pomijam: brak programu yay");
-            return;
-        };
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+    fn aur_is_installed_only_through_poligraf_with_questions() {
+        let (log, _) = run_aur_script(0);
+        assert_eq!(log, "poligraf install --ask pakiet-testowy\n");
+    }
+
+    #[test]
+    fn refusing_is_not_reported_as_a_failure() {
+        let (_, out) = run_aur_script(1);
+        assert!(out.contains("Nie zainstalowano przeglądarki"), "{out}");
+        assert!(!out.contains("Coś poszło nie tak"), "{out}");
+        assert!(!out.contains("Gotowe!"), "{out}");
+    }
+
+    #[test]
+    fn a_poligraf_error_is_reported_as_a_failure() {
+        let (_, out) = run_aur_script(2);
+        assert!(out.contains("Coś poszło nie tak (kod błędu: 2)"), "{out}");
     }
 }

@@ -16,7 +16,7 @@ mod sandbox;
 mod scanner;
 mod state;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::IsTerminal;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -49,6 +49,10 @@ enum Cmd {
     Install {
         #[arg(required = true)]
         packages: Vec<String>,
+        /// Sprawdź też zależności z AUR i pytaj (domyślnie "nie") przed budowaniem oraz przed
+        /// instalacją, także przy zielonym wyniku.
+        #[arg(long)]
+        ask: bool,
     },
     /// Jak install, ale bez instalacji i bez zapisu stanu (tylko raport).
     Check {
@@ -114,7 +118,14 @@ fn run(cli: Cli) -> Result<bool> {
     let state_path = state::default_path()?;
     match cli.cmd {
         Cmd::Scan { .. } => unreachable!("handled above"),
-        Cmd::Install { packages } => build_and_maybe_install(&packages, Mode::Install, &state_path),
+        Cmd::Install {
+            packages,
+            ask: false,
+        } => build_and_maybe_install(&packages, Mode::Install, &state_path),
+        Cmd::Install {
+            packages,
+            ask: true,
+        } => ask_and_install(&packages, &state_path),
         Cmd::Check { packages } => build_and_maybe_install(&packages, Mode::Check, &state_path),
         Cmd::Info { packages } => info(&packages, &state_path).map(|_| true),
         Cmd::Status => status(&state_path).map(|_| true),
@@ -248,15 +259,18 @@ fn build_and_maybe_install(packages: &[String], mode: Mode, state_path: &Path) -
     Ok(all_ok)
 }
 
-fn process_base(
-    base: &str,
-    infos: &[AurInfo],
-    mode: Mode,
-    cache: &Path,
-    st: &mut State,
-    state_path: &Path,
-) -> Result<Outcome> {
-    let maintainer = infos[0].maintainer.clone();
+/// A package base cloned and described, nothing built yet.
+struct Prepared {
+    base: String,
+    infos: Vec<AurInfo>,
+    repo: PathBuf,
+    srcinfo: aur::SrcInfo,
+    domains: BTreeSet<String>,
+    prev: Option<BaseRecord>,
+    meta: Vec<Finding>,
+}
+
+fn prepare_base(base: &str, infos: &[AurInfo], cache: &Path, st: &State) -> Result<Prepared> {
     let repo = aur::sync_repo(base, cache)?;
     let committed = aur::read_srcinfo(&repo)?;
     if committed.pkgbase != base {
@@ -275,17 +289,69 @@ fn process_base(
 
     // Gate 1: metadata, before the build. PKGBUILD code has only run offline in the sandbox
     // (makepkg --printsrcinfo); sources are not downloaded yet.
-    let mut meta = report::compare_meta(prev.as_ref(), maintainer.as_deref(), &domains);
+    let mut meta = report::compare_meta(prev.as_ref(), infos[0].maintainer.as_deref(), &domains);
     meta.extend(drift.into_iter().map(Finding::SrcinfoMismatch));
-    if !meta.is_empty() {
+    Ok(Prepared {
+        base: base.to_string(),
+        infos: infos.to_vec(),
+        repo,
+        srcinfo,
+        domains,
+        prev,
+        meta,
+    })
+}
+
+fn metadata_report(p: &Prepared) -> String {
+    let title = format!("{}: zmiany w metadanych przed budowaniem", p.base);
+    report::render(&title, &p.meta)
+}
+
+fn process_base(
+    base: &str,
+    infos: &[AurInfo],
+    mode: Mode,
+    cache: &Path,
+    st: &mut State,
+    state_path: &Path,
+) -> Result<Outcome> {
+    let prepared = prepare_base(base, infos, cache, st)?;
+    if !prepared.meta.is_empty() {
         report::reset_terminal();
-        let title = format!("{base}: zmiany w metadanych przed budowaniem");
-        println!("{}", report::render(&title, &meta));
+        println!("{}", metadata_report(&prepared));
         if !report::confirm("Budować mimo to?") {
             return Ok(Outcome::Declined);
         }
     }
 
+    build_and_gate(prepared, mode, Ask::OnFindings, st, state_path)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    /// Question only when the gate found something (`install`, `check`).
+    OnFindings,
+    /// Always a question before `pacman -U` (`install --ask`).
+    Always { as_deps: bool },
+}
+
+fn build_and_gate(
+    prepared: Prepared,
+    mode: Mode,
+    ask: Ask,
+    st: &mut State,
+    state_path: &Path,
+) -> Result<Outcome> {
+    let Prepared {
+        base,
+        infos,
+        repo,
+        srcinfo,
+        domains,
+        prev,
+        meta: _,
+    } = prepared;
+    let maintainer = infos[0].maintainer.clone();
     sandbox::ensure_repo_deps(&srcinfo.build_deps)?;
     println!(
         ":: Pobieranie źródeł (poligraf, bez kodu PKGBUILD; weryfikacja makepkg bez sieci)..."
@@ -354,7 +420,8 @@ fn process_base(
         println!(":: Tryb check: nic nie instaluję, stan bez zmian");
         return Ok(Outcome::Done);
     }
-    if !findings.is_empty() && !report::confirm("Zainstalować?") {
+    let always = matches!(ask, Ask::Always { .. });
+    if (always || !findings.is_empty()) && !report::confirm("Zainstalować?") {
         return Ok(Outcome::Declined);
     }
 
@@ -362,7 +429,7 @@ fn process_base(
         .iter()
         .map(|(p, s)| (p.clone(), s.sha256.clone()))
         .collect();
-    sandbox::install_verified(&install)?;
+    sandbox::install_verified(&install, ask == Ask::Always { as_deps: true })?;
 
     // Record only after pacman succeeded; keep fingerprints of split packages not touched now.
     let mut record = BaseRecord {
@@ -378,11 +445,140 @@ fn process_base(
             .packages
             .insert(scan.name.clone(), scan.fingerprint.clone());
     }
-    st.bases.insert(base.to_string(), record);
+    st.bases.insert(base, record);
     st.save(state_path)
         .context("installed, but the state could not be saved")?;
     println!(":: Zapisano odcisk w {}", state_path.display());
     Ok(Outcome::Done)
+}
+
+/// What `install --ask` is going to build, AUR dependencies before their dependents.
+#[derive(Default)]
+struct Plan {
+    order: Vec<Prepared>,
+    /// Bases installed only because something else needs them.
+    deps: BTreeSet<String>,
+    visiting: BTreeSet<String>,
+}
+
+fn plan_packages(
+    names: &[String],
+    is_dep: bool,
+    cache: &Path,
+    st: &State,
+    plan: &mut Plan,
+) -> Result<()> {
+    for (base, infos) in lookup(names)? {
+        if plan.visiting.contains(&base) {
+            bail!("zależności z AUR tworzą pętlę przy {base}");
+        }
+        if let Some(done) = plan.order.iter_mut().find(|p| p.base == base) {
+            for info in infos {
+                if !done.infos.iter().any(|i| i.name == info.name) {
+                    done.infos.push(info);
+                }
+            }
+        } else {
+            plan.visiting.insert(base.clone());
+            let prepared = prepare_base(&base, &infos, cache, st)?;
+            let mut from_aur = Vec::new();
+            for dep in sandbox::unsatisfied_deps(&prepared.srcinfo.build_deps)? {
+                let name = sandbox::dep_name(&dep).to_string();
+                if !prepared.srcinfo.pkgnames.contains(&name) && !sandbox::in_repos(&dep)? {
+                    from_aur.push(name);
+                }
+            }
+            if !from_aur.is_empty() {
+                plan_packages(&from_aur, true, cache, st, plan)
+                    .with_context(|| format!("zależności z AUR paczki {base}"))?;
+            }
+            plan.visiting.remove(&base);
+            if is_dep {
+                plan.deps.insert(base.clone());
+            }
+            plan.order.push(prepared);
+        }
+        if !is_dep {
+            plan.deps.remove(&base);
+        }
+    }
+    Ok(())
+}
+
+/// Everything poligraf knows before building.
+fn print_plan(plan: &Plan) -> Result<()> {
+    report::reset_terminal();
+    println!("\n:: Poligraf: sprawdzenie przed budowaniem");
+    for p in &plan.order {
+        let kind = if plan.deps.contains(&p.base) {
+            "zależność z AUR"
+        } else {
+            "wybrana paczka"
+        };
+        println!(
+            "\n{} {}  [{kind}]",
+            p.base,
+            report::clean(&p.srcinfo.full_version())
+        );
+        println!(
+            "  opiekun:        {}",
+            report::clean(maintainer_label(p.infos[0].maintainer.as_deref()))
+        );
+        println!(
+            "  zmieniona:      {}",
+            report::format_date(p.infos[0].last_modified)
+        );
+        match &p.prev {
+            Some(r) => println!("  zatwierdzona:   {}", report::clean(&r.version)),
+            None => println!("  zatwierdzona:   nigdy (nowa dla Poligrafa)"),
+        }
+        for domain in &p.domains {
+            println!("  źródło:         {}", report::clean(domain));
+        }
+        let missing = sandbox::unsatisfied_deps(&p.srcinfo.build_deps)?;
+        if !missing.is_empty() {
+            println!("  doinstaluje:    {}", report::clean(&missing.join(" ")));
+        }
+        println!("  PKGBUILD:       {}", p.repo.join("PKGBUILD").display());
+        warn_unverified(&p.srcinfo);
+        if !p.meta.is_empty() {
+            println!("{}", metadata_report(p));
+        }
+    }
+    println!("\n:: Co dokładnie robi instalacja, widać dopiero po zbudowaniu. Zapytam drugi raz.");
+    Ok(())
+}
+
+fn ask_and_install(packages: &[String], state_path: &Path) -> Result<bool> {
+    let cache = state::cache_dir()?;
+    let mut st = State::load(state_path)?;
+    let mut plan = Plan::default();
+    plan_packages(packages, false, &cache, &st, &mut plan)?;
+    print_plan(&plan)?;
+    if !report::confirm("Zbudować?") {
+        println!(":: Przerwano: nic nie zbudowano ani nie zainstalowano");
+        return Ok(false);
+    }
+    let mut installed_now = Vec::new();
+    for prepared in plan.order {
+        let base = prepared.base.clone();
+        let ask = Ask::Always {
+            as_deps: plan.deps.contains(&base),
+        };
+        println!(":: {base}");
+        if build_and_gate(prepared, Mode::Install, ask, &mut st, state_path)? == Outcome::Declined {
+            println!(":: {base}: przerwano, tej paczki nie zainstalowano");
+            if !installed_now.is_empty() {
+                println!(
+                    ":: Wcześniej zainstalowane zależności zostają: {}",
+                    installed_now.join(" ")
+                );
+            }
+            return Ok(false);
+        }
+        installed_now.push(base);
+    }
+    Ok(true)
 }
 
 fn info(packages: &[String], state_path: &Path) -> Result<()> {

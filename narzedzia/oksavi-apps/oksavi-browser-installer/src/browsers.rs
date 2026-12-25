@@ -10,7 +10,7 @@ impl Source {
         match self {
             Source::Repo(_) => "Oficjalne repozytorium",
             Source::Flatpak(_) => "Flathub (Flatpak)",
-            Source::Aur(_) => "AUR (yay)",
+            Source::Aur(_) => "AUR (sprawdza Poligraf)",
         }
     }
 
@@ -24,7 +24,7 @@ impl Source {
         match self {
             Source::Repo(_) => "Najszybsza i najbardziej zintegrowana opcja. Aktualizuje się razem z całym systemem.",
             Source::Flatpak(_) => "Działa w odizolowanym środowisku (piaskownicy). Aktualizacje przez Discover lub flatpak update.",
-            Source::Aur(_) => "Pakiet tworzony przez społeczność lub producenta. Pobierany i instalowany automatycznie przez yay.",
+            Source::Aur(_) => "Pakiet tworzony przez społeczność lub producenta. Poligraf pokaże raport i zapyta, zanim cokolwiek zbuduje i zainstaluje.",
         }
     }
 }

@@ -1,11 +1,12 @@
 # OKsavi Linux – powitanie i instalator przeglądarek
 pkgname=oksavi-apps
 pkgver=1.0.0
-pkgrel=2
+pkgrel=3
 pkgdesc='OKsavi Linux: powitanie i instalator przeglądarek'
 arch=('x86_64')
 license=('GPL-3.0-or-later')
 depends=('gcc-libs' 'glibc' 'libglvnd' 'libxkbcommon' 'wayland' 'dbus' 'bash')
+optdepends=('poligraf: instalacja przeglądarek z AUR')
 makedepends=('cargo')
 options=('!lto')
 
